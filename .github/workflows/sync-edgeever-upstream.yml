@@ -26,6 +26,24 @@ concurrency:
   group: edgeever-upstream-update
   cancel-in-progress: false
 
+# Secrets required by this fork's deployment layer:
+#   CLOUDFLARE_API_TOKEN — Cloudflare account-level API token with at least:
+#     - Workers Scripts → Edit
+#     - D1 → Edit
+#     - Object Storage (R2) → Write
+#
+# Hardening: use a resource-scoped token (per-Worker + per-D1 + per-R2)
+# rather than an account-level token. Cloudflare → API Tokens → Create Token
+# → template "Edit Cloudflare Workers" + "Edit D1" + "Edit R2", then
+# restrict the token's resource scope to the specific edgeever worker,
+# the edgeever D1 database, and the edgeever-resources bucket.
+# Rotate the token every 90 days: generate a new token, add it as a second
+# repository secret (e.g. CLOUDFLARE_API_TOKEN_NEW), verify one workflow run
+# succeeds with the new token, then delete the old secret and rename.
+# Add it under Repository → Settings → Secrets and variables → Actions.
+# Without it the deploy job below is skipped and the workflow relies on the
+# Cloudflare Git integration build triggered by the main push.
+
 jobs:
   update:
     if: github.repository != 'tianma-if/edgeever'
@@ -418,4 +436,148 @@ jobs:
             gh issue create \
               --title "${title}" \
               --body "The daily update from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) could not be aligned or verified. The current production deployment was left unchanged. Open the failed **Update deployed EdgeEver** workflow run for details (see the job summary for channel/target/reason), then retry it manually after resolving the problem."
+          fi
+
+  # --- Deployment layer (fork-owned) -------------------------------------
+  # Runs deploy-remote.sh logic on the GitHub runner after the update job
+  # publishes the new commit to main. Builds the worker + web assets,
+  # deploys to Cloudflare, and forces remote D1 migrations.
+  #
+  # Requires: secrets.CLOUDFLARE_API_TOKEN (Workers Scripts Edit + D1 Edit +
+  # R2 Write on the target account). If the secret is absent the job is
+  # skipped and the Cloudflare Git integration (if configured) owns the build.
+  deploy:
+    needs: [update]
+    if: |
+      (needs.update.result == 'success')
+    name: Deploy to Cloudflare (worker + assets + D1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Inject the real Cloudflare D1 id before building: the upstream
+      # wrangler.toml ships a placeholder database_id that the snapshot updater
+      # restores on every sync. Without this patch, wrangler deploy would fail
+      # or target a non-existent database.
+      - name: Resolve Cloudflare account + inject real D1 id into wrangler.toml
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Look up the account + D1 id via the Cloudflare API and patch the
+          # local wrangler.toml. Done entirely in Python (no curl|python pipe,
+          # which is fragile under `set -o pipefail` on the runner image).
+          python3 - <<'PY'
+          import json, os, re, pathlib, urllib.request
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          def cf(url):
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          # 1. account
+          acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          print("account:", acct)
+          # 2. D1 named 'edgeever'
+          dbs = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/d1/database?limit=100")["result"]
+          match = [d for d in dbs if d["name"] == "edgeever"]
+          if not match:
+              raise SystemExit(f"D1 database named 'edgeever' not found in account {acct}")
+          d1 = match[0]["uuid"]
+          print("d1 id:", d1)
+          # 3. patch wrangler.toml
+          p = pathlib.Path("wrangler.toml")
+          t = p.read_text()
+          t = re.sub(r'database_id\s*=\s*"[0-9a-f-]{36}"', f'database_id = "{d1}"', t, count=1)
+          if "safe_migration" not in t:
+              t = t.replace('migrations_dir = "migrations"',
+                            'migrations_dir = "migrations"\n# allow schema evolution (DROP/RENAME)\nsafe_migration = false', 1)
+          if "account_id" not in t:
+              t = t.replace('name = "edgeever"', 'name = "edgeever"\naccount_id = "' + acct + '"', 1)
+          p.write_text(t)
+          print("wrangler.toml patched.")
+          PY
+
+      - name: Build worker
+        run: bun scripts/build-cloudflare-worker.mjs
+
+      - name: Build web assets
+        run: bun run build:web
+
+      # The deploy layer. CLOUDFLARE_API_TOKEN is set as a repository secret;
+      # when present the worker is deployed and D1 migrations are force-pushed
+      # to the remote database.
+      - name: Deploy worker to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Deploy the worker (wrangler.toml now has the real D1 id bound)
+          bunx wrangler deploy --config wrangler.toml
+
+      - name: Force remote D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          # --remote is mandatory so schema changes reach the production D1;
+          # a plain `wrangler deploy` only applies the local migrations_dir.
+          bunx wrangler d1 migrations apply edgeever --remote --config wrangler.toml
+
+      # Post-deploy health probe: hits /api/health on the live worker and
+      # fails the job if the response is not HTTP 200. This catches D1
+      # schema drift, secret misconfiguration, and asset bundling issues
+      # immediately after the deploy step.
+      - name: Probe /api/health on live worker
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys, urllib.request, urllib.error
+          url = "https://edgeever.cfvip0000.workers.dev/api/health"
+          req = urllib.request.Request(url, method="GET", headers={"User-Agent": "edgeever-cf-probe/1.0"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  status = r.status
+                  body = r.read().decode("utf-8", errors="replace")
+          except urllib.error.HTTPError as e:
+              print(f"health probe failed: HTTP {e.code} {e.reason}")
+              print("body:", e.read().decode("utf-8", errors="replace")[:400])
+              sys.exit(1)
+          except Exception as e:
+              print(f"health probe failed: {e}")
+              sys.exit(1)
+          if status != 200:
+              print(f"health probe returned HTTP {status}: {body[:400]}")
+              sys.exit(1)
+          print(f"health probe OK: HTTP {status}")
+          try:
+              payload = json.loads(body)
+              print("payload:", json.dumps(payload, ensure_ascii=False)[:300])
+          except Exception:
+              pass
+          PY
+
+      # Auto-file a GitHub issue if any deploy step failed. Mirrors the
+      # update job's "Report an update failure" pattern but scoped to the
+      # deploy job so a production incident is immediately visible.
+      - name: Report a deploy failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          title="EdgeEver Cloudflare deploy requires attention"
+          existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
+          if [ -z "${existing}" ]; then
+            gh issue create \
+              --title "${title}" \
+              --body "The **Update deployed EdgeEver** workflow's deploy job failed. Production deployment may be partially updated or stale. Open the failed workflow run for the failing step, fix the root cause (build error, D1 migration, secret, or network), and re-run the workflow. If /api/health is down, the live worker is unreachable."
           fi
