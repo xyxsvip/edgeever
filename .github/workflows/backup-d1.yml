@@ -7,11 +7,10 @@ name: Back up EdgeEver D1
 #   The `wrangler d1 export` command refuses to export databases with
 #   virtual tables ("cannot export databases with virtual tables (like
 #   FTS5)"). So we fall back to a table-by-table SQL dump: enumerate
-#   tables via SQLite_master, then run `wrangler d1 execute edgeever
+#   tables via sqlite_master, then run `wrangler d1 execute edgeever
 #   --remote --command "SELECT * FROM <t>"` for each, capturing the JSON
 #   results into a single .sql file. On restore, re-create the FTS5
-#   virtual tables from their CREATE statements (also captured) and
-#   replay the data inserts.
+#   virtual tables and replay the INSERTs.
 #
 # Requires: secrets.CLOUDFLARE_API_TOKEN (D1 Read + R2 Write on the
 # edgeever-backups bucket, auto-created on first run).
@@ -84,11 +83,10 @@ jobs:
           PY
 
       # Enumerate tables, dump each via wrangler d1 execute --remote.
-      # Output is a single .sql file with CREATE TABLE/INDEX statements
-      # (from sqlite_master, excluding virtual tables) plus INSERT rows
-      # for each table. FTS5 virtual tables are noted but not dumped
-      # (they cannot be dumped); their CREATE statements are captured
-      # separately so a restore can rebuild them.
+      # Output is a single .sql file with INSERT rows for each table.
+      # FTS5 virtual tables are noted but not dumped (they cannot be
+      # dumped via wrangler d1 execute); their names are captured so a
+      # restore can rebuild them.
       - name: Export D1 table-by-table to SQL
         id: export
         env:
@@ -100,32 +98,56 @@ jobs:
           bucket_tmp="$(mktemp -d)"
           trap 'rm -rf "${bucket_tmp}"' EXIT
 
-          # 1. Get list of tables (excluding FTS5 virtual tables and sqlite_ internals)
-          #    Capture stdout to a file; stderr is logged separately so a
-          #    wrangler failure does not poison the JSON.
+          # 1. Get list of tables (excluding FTS5 virtual tables and
+          #    sqlite_ internals). wrangler's stdout is mixed (banner +
+          #    progress lines followed by a JSON array), so we capture it
+          #    raw and parse the JSON array in Python below.
           bunx wrangler d1 execute edgeever --remote --command \
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name" \
-            --config wrangler.toml > "${bucket_tmp}/tables.json" 2> "${bucket_tmp}/tables.err"
+            --config wrangler.toml > "${bucket_tmp}/tables.raw" 2> "${bucket_tmp}/tables.err"
 
-          # 2. Get CREATE statements for virtual tables (FTS5) so a restore
-          #    can rebuild them. (For FTS5 the `sql` column in sqlite_master
-          #    is NULL, so we also capture the table name for reference.)
+          # 2. Get FTS5 virtual table names (sql is NULL in sqlite_master
+          #    for FTS5, so capture the name for restore reference).
           bunx wrangler d1 execute edgeever --remote --command \
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NULL ORDER BY name" \
-            --config wrangler.toml > "${bucket_tmp}/virtual_tables.json" 2> "${bucket_tmp}/virtual.err"
+            --config wrangler.toml > "${bucket_tmp}/virtual.raw" 2> "${bucket_tmp}/virtual.err"
 
-          # Quick sanity check: the table list must be valid JSON before
-          # proceeding; otherwise dump the stderr for diagnostics.
-          if ! python3 -c "import json,sys; d=json.load(open('${bucket_tmp}/tables.json')); print(len(d.get('results',[{}])[0].get('results',[])), 'tables ok')" 2> /dev/null; then
-            echo "tables.json is not valid JSON; wrangler stderr:" >&2
+          # Quick sanity check: the table list must yield a parseable JSON
+          # array before proceeding; otherwise dump the raw output for
+          # diagnostics.
+          if ! python3 - "${bucket_tmp}/tables.raw" <<'PY' 2>/dev/null
+          import json, sys
+          p = sys.argv[1]
+          raw = open(p).read()
+          s, e = raw.find('['), raw.rfind(']')
+          if s == -1 or e == -1 or e < s:
+              sys.exit('no JSON array found in ' + p)
+          d = json.loads(raw[s:e+1])
+          results = d[0].get('results', []) if d else []
+          print(len(results), 'tables ok')
+          PY
+          then
+            echo "tables.raw has no parseable JSON array; raw output:" >&2
+            cat "${bucket_tmp}/tables.raw" >&2 || true
+            echo "--- stderr ---" >&2
             cat "${bucket_tmp}/tables.err" >&2 || true
             exit 1
           fi
 
-          python3 - "${out}" "${bucket_tmp}/tables.json" "${bucket_tmp}/virtual_tables.json" <<'PY'
+          python3 - "${out}" "${bucket_tmp}/tables.raw" "${bucket_tmp}/virtual.raw" <<'PY'
           import json, os, re, sys, subprocess
-          out, tables_json, virtual_json = sys.argv[1], sys.argv[2], sys.argv[3]
+          out, tables_raw, virtual_raw = sys.argv[1], sys.argv[2], sys.argv[3]
           token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+          def parse_wout(p):
+              """Extract the JSON array from wrangler's mixed stdout."""
+              raw = open(p).read()
+              s, e = raw.find('['), raw.rfind(']')
+              if s == -1 or e == -1 or e < s:
+                  return []
+              try:
+                  return json.loads(raw[s:e+1])
+              except Exception:
+                  return []
           def cf_exec(sql):
               r = subprocess.run(
                   ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
@@ -133,20 +155,22 @@ jobs:
                   capture_output=True, text=True, timeout=180,
                   env={**os.environ, "CLOUDFLARE_API_TOKEN": token})
               if r.returncode != 0:
-                  # A single failing table should not abort the whole backup;
-                  # record it and continue so the remaining tables are still
-                  # captured. The caller can inspect which tables failed.
                   print(f"WARNING: table dump failed for: {sql[:60]}")
                   print("  stderr:", r.stderr[:300])
                   return None
-              return r.stdout
-          # parse tables.json
-          tdata = json.load(open(tables_json))
-          tbls = [row["name"] for row in tdata.get("results", [{}])[0].get("results", [])]
-          # parse virtual tables (names only; FTS5 sql is NULL in sqlite_master)
-          vdata = json.load(open(virtual_json))
-          vt_rows = vdata.get("results", [{}])[0].get("results", [])
-          vt_names = [r["name"] for r in vt_rows]
+              # Extract the JSON array from wrangler's mixed stdout.
+              s, e = r.stdout.find('['), r.stdout.rfind(']')
+              if s == -1 or e == -1 or e < s:
+                  print(f"WARNING: no JSON array in wrangler output for {sql[:60]}")
+                  print("  stdout tail:", r.stdout[-300:])
+                  return None
+              return r.stdout[s:e+1]
+          # parse tables
+          tdata = parse_wout(tables_raw)
+          tbls = [row["name"] for row in (tdata[0].get("results", []) if tdata else [])]
+          # parse virtual tables
+          vdata = parse_wout(virtual_raw)
+          vt_names = [row["name"] for row in (vdata[0].get("results", []) if vdata else [])]
           failed_tables = []
           with open(out, "w", encoding="utf-8") as f:
               import datetime
@@ -164,7 +188,7 @@ jobs:
                       failed_tables.append(t)
                       continue
                   rdata = json.loads(out_json)
-                  rows = rdata.get("results", [{}])[0].get("results", [])
+                  rows = rdata[0].get("results", []) if rdata else []
                   if not rows:
                       f.write("-- (empty table)\n")
                       continue
@@ -269,9 +293,8 @@ jobs:
 
       # The fork has GitHub Issues disabled, so the upstream auto-issue
       # pattern cannot open issues here. Instead, surface the failure in
-      # the workflow run summary and rely on the run status (which the
-      # daily schedule's failure is visible under the Actions tab) plus
-      # the retained backups in R2 as the audit trail.
+      # the workflow run summary and rely on the run status (visible under
+      # the Actions tab) plus the retained backups in R2 as the audit trail.
       - name: Report a backup failure
         if: failure()
         continue-on-error: true
