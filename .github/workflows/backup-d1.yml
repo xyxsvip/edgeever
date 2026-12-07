@@ -101,50 +101,68 @@ jobs:
           trap 'rm -rf "${bucket_tmp}"' EXIT
 
           # 1. Get list of tables (excluding FTS5 virtual tables and sqlite_ internals)
+          #    Capture stdout to a file; stderr is logged separately so a
+          #    wrangler failure does not poison the JSON.
           bunx wrangler d1 execute edgeever --remote --command \
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name" \
-            --config wrangler.toml > "${bucket_tmp}/tables.json"
+            --config wrangler.toml > "${bucket_tmp}/tables.json" 2> "${bucket_tmp}/tables.err"
 
           # 2. Get CREATE statements for virtual tables (FTS5) so a restore
-          #    can rebuild them.
+          #    can rebuild them. (For FTS5 the `sql` column in sqlite_master
+          #    is NULL, so we also capture the table name for reference.)
           bunx wrangler d1 execute edgeever --remote --command \
-            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NULL ORDER BY name" \
-            --config wrangler.toml > "${bucket_tmp}/virtual_tables.json"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NULL ORDER BY name" \
+            --config wrangler.toml > "${bucket_tmp}/virtual_tables.json" 2> "${bucket_tmp}/virtual.err"
+
+          # Quick sanity check: the table list must be valid JSON before
+          # proceeding; otherwise dump the stderr for diagnostics.
+          if ! python3 -c "import json,sys; d=json.load(open('${bucket_tmp}/tables.json')); print(len(d.get('results',[{}])[0].get('results',[])), 'tables ok')" 2> /dev/null; then
+            echo "tables.json is not valid JSON; wrangler stderr:" >&2
+            cat "${bucket_tmp}/tables.err" >&2 || true
+            exit 1
+          fi
 
           python3 - "${out}" "${bucket_tmp}/tables.json" "${bucket_tmp}/virtual_tables.json" <<'PY'
-          import json, os, re, sys, subprocess, urllib.request
+          import json, os, re, sys, subprocess
           out, tables_json, virtual_json = sys.argv[1], sys.argv[2], sys.argv[3]
+          token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
           def cf_exec(sql):
               r = subprocess.run(
                   ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
                    "--command", sql, "--config", "wrangler.toml"],
-                  capture_output=True, text=True, timeout=120,
-                  env={**os.environ, "CLOUDFLARE_API_TOKEN": os.environ.get("CLOUDFLARE_API_TOKEN","")})
+                  capture_output=True, text=True, timeout=180,
+                  env={**os.environ, "CLOUDFLARE_API_TOKEN": token})
               if r.returncode != 0:
-                  print("wrangler d1 execute failed:", r.stderr[:400])
-                  sys.exit(1)
+                  # A single failing table should not abort the whole backup;
+                  # record it and continue so the remaining tables are still
+                  # captured. The caller can inspect which tables failed.
+                  print(f"WARNING: table dump failed for: {sql[:60]}")
+                  print("  stderr:", r.stderr[:300])
+                  return None
               return r.stdout
-          # parse tables.json: wrangler JSON output has result arrays
+          # parse tables.json
           tdata = json.load(open(tables_json))
           tbls = [row["name"] for row in tdata.get("results", [{}])[0].get("results", [])]
-          # parse virtual tables
+          # parse virtual tables (names only; FTS5 sql is NULL in sqlite_master)
           vdata = json.load(open(virtual_json))
           vt_rows = vdata.get("results", [{}])[0].get("results", [])
-          vt_defs = [(r["name"], r.get("sql","")) for r in vt_rows if r.get("sql")]
+          vt_names = [r["name"] for r in vt_rows]
+          failed_tables = []
           with open(out, "w", encoding="utf-8") as f:
+              import datetime
               f.write("-- EdgeEver D1 backup (table-by-table)\n")
-              f.write(f"-- generated: {__import__('datetime').datetime.utcnow().isoformat()}Z\n")
+              f.write(f"-- generated: {datetime.datetime.utcnow().isoformat()}Z\n")
               f.write("-- FTS5 virtual tables are NOT dumped (wrangler cannot export virtual tables).\n")
-              f.write("-- On restore: re-create virtual tables from the definitions below, then replay INSERTs.\n\n")
-              # virtual table definitions
-              f.write("-- ===== VIRTUAL TABLE DEFINITIONS (FTS5, re-create on restore) =====\n")
-              for name, sql in vt_defs:
-                  f.write(f"-- {name}:\n")
-                  f.write(f"--   {sql}\n")
-              f.write("\n-- ===== DATA (table-by-table INSERTs) =====\n")
+              f.write("-- On restore: re-create FTS5 virtual tables, then replay the INSERTs below.\n\n")
+              f.write(f"-- ===== VIRTUAL TABLE NAMES (rebuild on restore): {', '.join(vt_names) or '(none)'} =====\n\n")
+              f.write("-- ===== DATA (table-by-table INSERTs) =====\n")
               for t in tbls:
                   f.write(f"\n-- ===== TABLE {t} =====\n")
                   out_json = cf_exec(f'SELECT * FROM "{t}"')
+                  if out_json is None:
+                      f.write("-- (dump failed; see workflow log for this table)\n")
+                      failed_tables.append(t)
+                      continue
                   rdata = json.loads(out_json)
                   rows = rdata.get("results", [{}])[0].get("results", [])
                   if not rows:
@@ -157,12 +175,14 @@ jobs:
                           v = row.get(c)
                           if v is None:
                               vals.append("NULL")
-                          elif isinstance(v, (int, float)):
-                              vals.append(str(v))
+                          elif isinstance(v, (int, float, bool)):
+                              vals.append(str(v).lower() if isinstance(v, bool) else str(v))
                           else:
                               vals.append("'" + str(v).replace("'", "''") + "'")
                       f.write(f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({', '.join(vals)});\n")
-              print(f"exported {len(tbls)} tables + {len(vt_defs)} virtual table defs to {out}")
+              print(f"exported {len(tbls)} tables + {len(vt_names)} virtual table names to {out}")
+              if failed_tables:
+                  print(f"WARNING: {len(failed_tables)} tables failed to dump: {', '.join(failed_tables)}")
           PY
           echo "exported ${out} ($(du -h "${out}" | cut -f1))"
           echo "backup_file=${out}" >> "${GITHUB_OUTPUT}"
