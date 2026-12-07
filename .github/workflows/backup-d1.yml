@@ -270,8 +270,11 @@ jobs:
             --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
+          # Tolerates a 404 on the list endpoint — a brand-new bucket with
+          # no objects yet may return 404 (no list endpoint available yet),
+          # in which case there is nothing to prune.
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.parse
+          import json, os, urllib.request, urllib.parse, urllib.error
           token = os.environ["CLOUDFLARE_API_TOKEN"]
           keep = int(os.environ["KEEP"])
           bucket = os.environ["bucket"]
@@ -286,23 +289,35 @@ jobs:
           acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
           cursor = ""
           keys = []
+          list_failed = False
           while True:
               qs = "?limit=1000"
               if cursor:
                   qs += "&cursor=" + urllib.parse.quote(cursor)
-              r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
+              try:
+                  r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("list endpoint 404 (new or empty bucket); nothing to prune")
+                      list_failed = True
+                      break
+                  raise
               for o in r.get("result", {}).get("objects", []):
                   if o["key"].endswith(".sql"):
                       keys.append(o["key"])
               cursor = r.get("result", {}).get("cursor")
               if not cursor or not r["result"].get("truncated"):
                   break
-          keys.sort(reverse=True)
-          for old in keys[keep:]:
-              cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(old)}",
-                 method="DELETE")
-              print("deleted", old)
-          print(f"retained {min(len(keys), keep)} of {len(keys)} backups")
+          if not list_failed:
+              keys.sort(reverse=True)
+              for old in keys[keep:]:
+                  try:
+                      cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(old)}",
+                         method="DELETE")
+                      print("deleted", old)
+                  except urllib.error.HTTPError as e:
+                      print(f"WARNING: failed to delete {old}: HTTP {e.code}")
+              print(f"retained {min(len(keys), keep)} of {len(keys)} backups")
           PY
 
       # The fork has GitHub Issues disabled, so the upstream auto-issue
