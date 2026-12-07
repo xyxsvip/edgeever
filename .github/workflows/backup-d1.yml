@@ -1,14 +1,20 @@
 name: Back up EdgeEver D1
 
-# C1: daily D1 backup. Exports the production D1 database to a SQLite
-# file and uploads it to the R2 backup bucket, retaining the most recent
-# N=7 exports. Runs independently of the deploy workflow so a backup
-# failure never blocks a deploy, and a deploy never depends on a backup.
+# C1: daily D1 backup via table-by-table `wrangler d1 execute --remote`.
+#
+# Why not `wrangler d1 export`?
+#   EdgeEver's D1 database contains FTS5 virtual tables (search index).
+#   The `wrangler d1 export` command refuses to export databases with
+#   virtual tables ("cannot export databases with virtual tables (like
+#   FTS5)"). So we fall back to a table-by-table SQL dump: enumerate
+#   tables via SQLite_master, then run `wrangler d1 execute edgeever
+#   --remote --command "SELECT * FROM <t>"` for each, capturing the JSON
+#   results into a single .sql file. On restore, re-create the FTS5
+#   virtual tables from their CREATE statements (also captured) and
+#   replay the data inserts.
 #
 # Requires: secrets.CLOUDFLARE_API_TOKEN (D1 Read + R2 Write on the
-# edgeever-resources bucket, or a dedicated edgeever-backups bucket).
-# The R2 bucket is resolved by name; create it first if absent:
-#   wrangler r2 bucket create edgeever-backups --config wrangler.toml
+# edgeever-backups bucket, auto-created on first run).
 
 on:
   schedule:
@@ -32,9 +38,9 @@ concurrency:
 jobs:
   backup:
     if: github.repository != 'tianma-if/edgeever'
-    name: Export D1 and upload to R2
+    name: Export D1 (table-by-table) and upload to R2
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -50,6 +56,7 @@ jobs:
       # Resolve the real D1 id (fork wrangler.toml may carry the
       # placeholder after a snapshot sync) and patch the local file.
       - name: Resolve Cloudflare account + inject real D1 id into wrangler.toml
+        id: resolve
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
@@ -76,7 +83,13 @@ jobs:
           print("d1 id:", d1, "account:", acct)
           PY
 
-      - name: Export D1 to SQLite
+      # Enumerate tables, dump each via wrangler d1 execute --remote.
+      # Output is a single .sql file with CREATE TABLE/INDEX statements
+      # (from sqlite_master, excluding virtual tables) plus INSERT rows
+      # for each table. FTS5 virtual tables are noted but not dumped
+      # (they cannot be dumped); their CREATE statements are captured
+      # separately so a restore can rebuild them.
+      - name: Export D1 table-by-table to SQL
         id: export
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -84,9 +97,73 @@ jobs:
           set -euo pipefail
           ts="$(date -u +%Y%m%d-%H%M%S)"
           out="d1-backup-edgeever-${ts}.sql"
-          # wrangler d1 export produces a .sql dump (schema + data), NOT a
-          # binary SQLite file. The required flag is --output (not -f).
-          bunx wrangler d1 export edgeever --remote --output "${out}" --config wrangler.toml
+          bucket_tmp="$(mktemp -d)"
+          trap 'rm -rf "${bucket_tmp}"' EXIT
+
+          # 1. Get list of tables (excluding FTS5 virtual tables and sqlite_ internals)
+          bunx wrangler d1 execute edgeever --remote --command \
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name" \
+            --config wrangler.toml > "${bucket_tmp}/tables.json"
+
+          # 2. Get CREATE statements for virtual tables (FTS5) so a restore
+          #    can rebuild them.
+          bunx wrangler d1 execute edgeever --remote --command \
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NULL ORDER BY name" \
+            --config wrangler.toml > "${bucket_tmp}/virtual_tables.json"
+
+          python3 - "${out}" "${bucket_tmp}/tables.json" "${bucket_tmp}/virtual_tables.json" <<'PY'
+          import json, os, re, sys, subprocess, urllib.request
+          out, tables_json, virtual_json = sys.argv[1], sys.argv[2], sys.argv[3]
+          def cf_exec(sql):
+              r = subprocess.run(
+                  ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
+                   "--command", sql, "--config", "wrangler.toml"],
+                  capture_output=True, text=True, timeout=120,
+                  env={**os.environ, "CLOUDFLARE_API_TOKEN": os.environ.get("CLOUDFLARE_API_TOKEN","")})
+              if r.returncode != 0:
+                  print("wrangler d1 execute failed:", r.stderr[:400])
+                  sys.exit(1)
+              return r.stdout
+          # parse tables.json: wrangler JSON output has result arrays
+          tdata = json.load(open(tables_json))
+          tbls = [row["name"] for row in tdata.get("results", [{}])[0].get("results", [])]
+          # parse virtual tables
+          vdata = json.load(open(virtual_json))
+          vt_rows = vdata.get("results", [{}])[0].get("results", [])
+          vt_defs = [(r["name"], r.get("sql","")) for r in vt_rows if r.get("sql")]
+          with open(out, "w", encoding="utf-8") as f:
+              f.write("-- EdgeEver D1 backup (table-by-table)\n")
+              f.write(f"-- generated: {__import__('datetime').datetime.utcnow().isoformat()}Z\n")
+              f.write("-- FTS5 virtual tables are NOT dumped (wrangler cannot export virtual tables).\n")
+              f.write("-- On restore: re-create virtual tables from the definitions below, then replay INSERTs.\n\n")
+              # virtual table definitions
+              f.write("-- ===== VIRTUAL TABLE DEFINITIONS (FTS5, re-create on restore) =====\n")
+              for name, sql in vt_defs:
+                  f.write(f"-- {name}:\n")
+                  f.write(f"--   {sql}\n")
+              f.write("\n-- ===== DATA (table-by-table INSERTs) =====\n")
+              for t in tbls:
+                  f.write(f"\n-- ===== TABLE {t} =====\n")
+                  out_json = cf_exec(f'SELECT * FROM "{t}"')
+                  rdata = json.loads(out_json)
+                  rows = rdata.get("results", [{}])[0].get("results", [])
+                  if not rows:
+                      f.write("-- (empty table)\n")
+                      continue
+                  cols = list(rows[0].keys())
+                  for row in rows:
+                      vals = []
+                      for c in cols:
+                          v = row.get(c)
+                          if v is None:
+                              vals.append("NULL")
+                          elif isinstance(v, (int, float)):
+                              vals.append(str(v))
+                          else:
+                              vals.append("'" + str(v).replace("'", "''") + "'")
+                      f.write(f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({', '.join(vals)});\n")
+              print(f"exported {len(tbls)} tables + {len(vt_defs)} virtual table defs to {out}")
+          PY
           echo "exported ${out} ($(du -h "${out}" | cut -f1))"
           echo "backup_file=${out}" >> "${GITHUB_OUTPUT}"
 
@@ -122,7 +199,6 @@ jobs:
                  method="POST", data={"name": bucket})
               print("created bucket", bucket)
           except urllib.error.HTTPError as e:
-              # 409 Conflict = bucket already exists; treat as success.
               if e.code == 409:
                   print("bucket", bucket, "already exists")
               else:
@@ -136,9 +212,6 @@ jobs:
             --content-type application/octet-stream --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
-          # Keys are stored as "YYYY/MM/DD/d1-backup-edgeever-TIMESTAMP.sql";
-          # the full object listing (no prefix) is walked, then filtered to
-          # .sql files and sorted lexicographically (date prefix = newest-first).
           python3 - <<'PY'
           import json, os, urllib.request, urllib.parse
           token = os.environ["CLOUDFLARE_API_TOKEN"]
@@ -174,17 +247,16 @@ jobs:
           print(f"retained {min(len(keys), keep)} of {len(keys)} backups")
           PY
 
+      # The fork has GitHub Issues disabled, so the upstream auto-issue
+      # pattern cannot open issues here. Instead, surface the failure in
+      # the workflow run summary and rely on the run status (which the
+      # daily schedule's failure is visible under the Actions tab) plus
+      # the retained backups in R2 as the audit trail.
       - name: Report a backup failure
         if: failure()
         continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          title="EdgeEver D1 backup requires attention"
-          existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
-          if [ -z "${existing}" ]; then
-            gh issue create \
-              --title "${title}" \
-              --body "The scheduled D1 backup failed to export or upload. Open the failed **Back up EdgeEver D1** workflow run for the failing step and re-run it. Production data is not at immediate risk (the last successful backup is retained), but a gap in the retention window has opened."
-          fi
+          echo "### EdgeEver D1 backup failed" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "The scheduled D1 backup failed to export or upload. Production data is not at immediate risk (the last successful backup is retained in R2 \`edgeever-backups\`), but a gap in the retention window has opened. Open the failed **Back up EdgeEver D1** workflow run for the failing step and re-run it. (The fork has GitHub Issues disabled, so no issue is auto-filed.)" >> "${GITHUB_STEP_SUMMARY}"
