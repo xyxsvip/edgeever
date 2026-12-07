@@ -1,11 +1,4 @@
-# ① Hardened wrangler.toml (deployment layer, fork-owned).
-# Real Cloudflare resource ids are hardcoded so the production deploy is
-# reproducible even if the upstream snapshot updater restores the placeholder
-# D1 id (which it does on every "Align to upstream" run). The workflow's
-# "Resolve Cloudflare account + inject real D1 id" step remains as a
-# belt-and-suspenders fallback that re-resolves these values from the CF API.
 name = "edgeever"
-account_id = "dabb0a2dc2d1cd2821fd35ee92263268"
 main = ".wrangler/edgeever-worker/index.js"
 compatibility_date = "2026-06-26"
 workers_dev = true
@@ -31,24 +24,13 @@ run_worker_first = ["/api/*", "/mcp", "/mcp/*", "/.well-known/oauth-protected-re
 [[d1_databases]]
 binding = "DB"
 database_name = "edgeever"
-database_id = "99bc506c-d6dc-48e2-9bc8-6cc0007e75f1"
+database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
-# Allow schema changes that wrangler would otherwise reject (DROP / RENAME / etc.).
-# Keep in sync with the upstream repository when the schema evolves.
-safe_migration = false
 
 [[r2_buckets]]
 binding = "RESOURCES"
 bucket_name = "edgeever-resources"
 preview_bucket_name = "edgeever-resources-preview"
-
-# C1 backup target bucket (read/write via the "Upload to R2 backup bucket"
-# step in .github/workflows/backup-d1.yml). The workflow's wrangler commands
-# run with --config wrangler.toml, so the bucket must be declared here for
-# wrangler to find it.
-[[r2_buckets]]
-binding = "BACKUPS"
-bucket_name = "edgeever-backups"
 
 [observability]
 enabled = true
