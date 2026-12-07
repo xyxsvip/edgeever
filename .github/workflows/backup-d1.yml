@@ -36,7 +36,15 @@ concurrency:
 
 jobs:
   backup:
-    if: github.repository != 'tianma-if/edgeever'
+    # This is a downstream fork-owned workflow. The upstream repository
+    # (tianma-if/edgeever) has its own backup infrastructure and GitHub
+    # Issues are disabled on that repo, so the fork must not run this
+    # scheduled backup there. Also skip when the fork opts into merge
+    # preservation, because that mode assumes the fork wants to keep its
+    # own custom workflows but the upstream updater may still align the
+    # managed product tree and this fork-level backup is not part of that
+    # managed set.
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
     name: Export D1 (table-by-table) and upload to R2
     runs-on: ubuntu-latest
     timeout-minutes: 30
