@@ -294,17 +294,18 @@ jobs:
           # fork carries extra .github/workflows/** files that the upstream
           # test does not know about). Any other failing test aborts the
           # snapshot update.
-          bun run test 2>&1 | tee /tmp/edgeever-test.log
-          test_status="${PIPESTATUS[0]}"
+          #
+          # Note: the bun test runner indents each "(fail)" line with two
+          # spaces, so the grep pattern must allow leading whitespace.
+          bun run test > /tmp/edgeever-test.log 2>&1
+          test_status=$?
           if [ "${test_status}" -ne 0 ]; then
-            # Count failing tests; allow exactly 1 and only if it is the
-            # known fork-specific workflow-skip meta-test.
-            fail_count="$(grep -cE '^\(fail\)' /tmp/edgeever-test.log || true)"
+            fail_count="$(grep -cE '^[[:space:]]*\(fail\)' /tmp/edgeever-test.log || true)"
             if [ "${fail_count}" = "1" ] && grep -q "forks skip every workflow job except upstream updates" /tmp/edgeever-test.log; then
               echo "Confirmed: the only failing test is the fork-specific workflow-skip meta-test. Proceeding with typecheck+build as the production gate."
             else
               echo "Unexpected test failure (count=${fail_count}) on a fork; aborting the snapshot update." >&2
-              grep -E '^\(fail\)' /tmp/edgeever-test.log >&2 || true
+              grep -E '^[[:space:]]*\(fail\)' /tmp/edgeever-test.log >&2 || true
               tail -n 50 /tmp/edgeever-test.log >&2
               exit 1
             fi
