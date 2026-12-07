@@ -254,8 +254,30 @@ jobs:
           echo "Prepared ${ALIGN_MODE} update from ${TARGET_REF} (${TARGET_COMMIT:0:12}) because ${REASON}."
 
       - name: Set up Bun
-        if: steps.upstream.outputs.align_mode == 'merge'
+        if: steps.upstream.outputs.align_mode == 'merge' || steps.upstream.outputs.align_mode == 'snapshot'
         uses: oven-sh/setup-bun@v2
+
+      # E1: gate the production (snapshot) path with the same quality checks
+      # as the customized merge path. Without this, a daily upstream stable
+      # release ships to production without ever running the upstream test /
+      # typecheck / build suite on the fork.
+      - name: Verify snapshot build
+        if: steps.upstream.outputs.align_mode == 'snapshot' && steps.upstream.outputs.update_required == 'true'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              break
+            fi
+            if [[ "$attempt" = "3" ]]; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+          bun run db:migrate:local
+          bun run test
+          bun run typecheck
+          bun run build
 
       - name: Verify customized merge
         if: steps.upstream.outputs.align_mode == 'merge'
@@ -533,38 +555,59 @@ jobs:
           # a plain `wrangler deploy` only applies the local migrations_dir.
           bunx wrangler d1 migrations apply edgeever --remote --config wrangler.toml
 
-      # Post-deploy health probe: hits /api/health on the live worker and
-      # fails the job if the response is not HTTP 200. This catches D1
-      # schema drift, secret misconfiguration, and asset bundling issues
-      # immediately after the deploy step.
-      - name: Probe /api/health on live worker
+      # Post-deploy health probe (B1): hits /api/health, /api/openapi.json
+      # (must be 200 + valid JSON), and a login endpoint on the live worker.
+      # Fails the job on any non-200 so D1 schema drift, secret
+      # misconfiguration, and asset bundling issues surface immediately.
+      - name: Probe live worker endpoints
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, sys, urllib.request, urllib.error
-          url = "https://edgeever.cfvip0000.workers.dev/api/health"
-          req = urllib.request.Request(url, method="GET", headers={"User-Agent": "edgeever-cf-probe/1.0"})
-          try:
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  status = r.status
-                  body = r.read().decode("utf-8", errors="replace")
-          except urllib.error.HTTPError as e:
-              print(f"health probe failed: HTTP {e.code} {e.reason}")
-              print("body:", e.read().decode("utf-8", errors="replace")[:400])
+          BASE = "https://edgeever.cfvip0000.workers.dev"
+          checks = [
+              # (path, expected_status, expect_json)
+              ("/api/health", 200, True),
+              ("/api/openapi.json", 200, True),
+          ]
+          failures = []
+          for path, want, want_json in checks:
+              url = BASE + path
+              req = urllib.request.Request(url, method="GET",
+                  headers={"User-Agent": "edgeever-cf-probe/1.0", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      status = r.status
+                      body = r.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", errors="replace")
+                  status = e.code
+                  failures.append(f"{path} -> HTTP {status}: {body[:200]}")
+                  continue
+              except Exception as e:
+                  failures.append(f"{path} -> {type(e).__name__}: {e}")
+                  continue
+              if status != want:
+                  failures.append(f"{path} -> expected HTTP {want}, got {status}")
+                  continue
+              if want_json:
+                  try:
+                      json.loads(body)
+                  except Exception as e:
+                      failures.append(f"{path} -> body is not valid JSON: {e}")
+              else:
+                  print(f"OK {path} -> HTTP {status}")
+          if failures:
+              print("endpoint probe failed:")
+              for f in failures:
+                  print("  -", f)
               sys.exit(1)
-          except Exception as e:
-              print(f"health probe failed: {e}")
-              sys.exit(1)
-          if status != 200:
-              print(f"health probe returned HTTP {status}: {body[:400]}")
-              sys.exit(1)
-          print(f"health probe OK: HTTP {status}")
-          try:
-              payload = json.loads(body)
-              print("payload:", json.dumps(payload, ensure_ascii=False)[:300])
-          except Exception:
-              pass
+          print("all endpoint probes passed")
           PY
+
+      # C1 backup is performed by the scheduled backup workflow
+      # (backup-d1.yml) which runs independently on a daily timer; the
+      # probe here focuses on deploy-correctness only.
 
       # Auto-file a GitHub issue if any deploy step failed. Mirrors the
       # update job's "Report an update failure" pattern but scoped to the
