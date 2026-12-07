@@ -83,11 +83,10 @@ jobs:
         run: |
           set -euo pipefail
           ts="$(date -u +%Y%m%d-%H%M%S)"
-          out="d1-backup-edgeever-${ts}.sqlite"
-          # wrangler d1 export <binding> --remote -f <file>: this version of
-          # wrangler requires an explicit output file; stdout redirect is
-          # not honored and exits 1 with "Missing required argument: output".
-          bunx wrangler d1 export DB --remote -f "${out}" --config wrangler.toml
+          out="d1-backup-edgeever-${ts}.sql"
+          # wrangler d1 export produces a .sql dump (schema + data), NOT a
+          # binary SQLite file. The required flag is --output (not -f).
+          bunx wrangler d1 export edgeever --remote --output "${out}" --config wrangler.toml
           echo "exported ${out} ($(du -h "${out}" | cut -f1))"
           echo "backup_file=${out}" >> "${GITHUB_OUTPUT}"
 
@@ -98,7 +97,7 @@ jobs:
           KEEP: ${{ inputs.keep || '7' }}
         run: |
           set -euo pipefail
-          local_file="$(ls -1 d1-backup-edgeever-*.sqlite | tail -n1)"
+          local_file="$(ls -1 d1-backup-edgeever-*.sql | tail -n1)"
           keep="${KEEP}"
           bucket="edgeever-backups"
           key="$(date -u +%Y/%m/%d)/${local_file}"
@@ -137,9 +136,9 @@ jobs:
             --content-type application/octet-stream --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
-          # Keys are stored as "YYYY/MM/DD/d1-backup-edgeever-TIMESTAMP.sqlite";
+          # Keys are stored as "YYYY/MM/DD/d1-backup-edgeever-TIMESTAMP.sql";
           # the full object listing (no prefix) is walked, then filtered to
-          # .sqlite files and sorted lexicographically (date prefix = newest-first).
+          # .sql files and sorted lexicographically (date prefix = newest-first).
           python3 - <<'PY'
           import json, os, urllib.request, urllib.parse
           token = os.environ["CLOUDFLARE_API_TOKEN"]
@@ -162,7 +161,7 @@ jobs:
                   qs += "&cursor=" + urllib.parse.quote(cursor)
               r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
               for o in r.get("result", {}).get("objects", []):
-                  if o["key"].endswith(".sqlite"):
+                  if o["key"].endswith(".sql"):
                       keys.append(o["key"])
               cursor = r.get("result", {}).get("cursor")
               if not cursor or not r["result"].get("truncated"):
@@ -178,6 +177,8 @@ jobs:
       - name: Report a backup failure
         if: failure()
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           title="EdgeEver D1 backup requires attention"
