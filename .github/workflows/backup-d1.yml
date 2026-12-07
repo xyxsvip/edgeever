@@ -98,18 +98,18 @@ jobs:
           bucket_tmp="$(mktemp -d)"
           trap 'rm -rf "${bucket_tmp}"' EXIT
 
-          # 1. Get list of tables (excluding FTS5 virtual tables and
-          #    sqlite_ internals). wrangler's stdout is mixed (banner +
-          #    progress lines followed by a JSON array), so we capture it
-          #    raw and parse the JSON array in Python below.
+          # 1. Get list of user tables (excluding FTS5 virtual tables,
+          #    sqlite_ internals, and Cloudflare's internal _cf_KV /
+          #    d1_migrations tables which are not restorable and are
+          #    access-prohibited by D1).
           bunx wrangler d1 execute edgeever --remote --command \
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name" \
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('_cf_KV','d1_migrations') AND sql IS NOT NULL ORDER BY name" \
             --config wrangler.toml > "${bucket_tmp}/tables.raw" 2> "${bucket_tmp}/tables.err"
 
           # 2. Get FTS5 virtual table names (sql is NULL in sqlite_master
           #    for FTS5, so capture the name for restore reference).
           bunx wrangler d1 execute edgeever --remote --command \
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NULL ORDER BY name" \
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('_cf_KV','d1_migrations') AND sql IS NULL ORDER BY name" \
             --config wrangler.toml > "${bucket_tmp}/virtual.raw" 2> "${bucket_tmp}/virtual.err"
 
           # Quick sanity check: the table list must yield a parseable JSON
@@ -251,8 +251,10 @@ jobs:
               print("bucket", bucket, "already exists (or create not permitted)")
           PY
 
-          # Binary upload via wrangler (reliable for arbitrary size).
-          bunx wrangler r2 object put "${bucket}/${key}" "${local_file}" \
+          # Binary upload via wrangler. This version of wrangler requires
+          # --file <path> (the bare positional file argument is not accepted).
+          bunx wrangler r2 object put "${bucket}/${key}" \
+            --file "${local_file}" \
             --content-type application/octet-stream --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
