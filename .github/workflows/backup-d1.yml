@@ -261,8 +261,12 @@ jobs:
 
           # Binary upload via wrangler. This version of wrangler requires
           # --file <path> (the bare positional file argument is not accepted).
+          # The "edgeever-backups" bucket is declared in wrangler.toml's
+          # [[r2_buckets]] block, but wrangler r2 object put needs an
+          # explicit --binding flag to target a bucket by name.
           bunx wrangler r2 object put "${bucket}/${key}" \
             --file "${local_file}" \
+            --binding BACKUPS \
             --content-type application/octet-stream --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
