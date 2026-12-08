@@ -332,3 +332,30 @@ jobs:
           echo "### EdgeEver D1 backup failed" >> "${GITHUB_STEP_SUMMARY}"
           echo "" >> "${GITHUB_STEP_SUMMARY}"
           echo "The scheduled D1 backup failed to export or upload. Production data is not at immediate risk (the last successful backup is retained in R2 \`edgeever-backups\`), but a gap in the retention window has opened. Open the failed **Back up EdgeEver D1** workflow run for the failing step and re-run it. (The fork has GitHub Issues disabled, so no issue is auto-filed.)" >> "${GITHUB_STEP_SUMMARY}"
+
+      # O1: push a Feishu webhook alert on failure so the operator is
+      # notified on their phone within seconds. The webhook URL is a
+      # repository secret; if absent the notification is silently skipped.
+      - name: Notify Feishu on backup failure
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          payload = {
+              "msg_type": "text",
+              "content": "[EdgeEver] D1 backup FAILED\nrun: " + run_id + "\n" + run_url
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
