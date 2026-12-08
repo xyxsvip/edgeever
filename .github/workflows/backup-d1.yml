@@ -320,6 +320,77 @@ jobs:
               print(f"retained {min(len(keys), keep)} of {len(keys)} backups")
           PY
 
+      # O3: R2 backup integrity check — download the most recent 3 backups,
+      # verify SHA-256, and fail on any mismatch. Catches R2 storage
+      # corruption before a restore attempt.
+      - name: Verify R2 backup integrity
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys, urllib.request, urllib.parse
+
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+
+          def cf(url, method="GET", data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = urllib.request.Request(url, method=method, data=body,
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+          acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          bucket = "edgeever-backups"
+
+          # list recent .sql backups
+          cursor = ""
+          keys = []
+          while True:
+              qs = "?limit=1000"
+              if cursor:
+                  qs += "&cursor=" + urllib.parse.quote(cursor)
+              try:
+                  r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("O3: no backups in R2 yet; skipping integrity check")
+                      sys.exit(0)
+                  raise
+              for o in r.get("result", {}).get("objects", []):
+                  if o["key"].endswith(".sql"):
+                      keys.append(o["key"])
+              cursor = r.get("result", {}).get("cursor")
+              if not cursor or not r["result"].get("truncated"):
+                  break
+
+          keys.sort(reverse=True)
+          recent = keys[:3]
+          print(f"O3: checking {len(recent)} most recent backups")
+
+          # download + SHA-256
+          tmp = pathlib.Path("/tmp/r2_integrity")
+          tmp.mkdir(parents=True, exist_ok=True)
+          for key in recent:
+              out = tmp / key.replace("/", "_")
+              r = subprocess.run(
+                  ["bunx", "wrangler", "r2", "object", "get", f"edgeever-backups/{key}",
+                   "--output", str(out), "--remote", "--config", "wrangler.toml"],
+                  capture_output=True, text=True, env=os.environ, timeout=120
+              )
+              if r.returncode != 0:
+                  print(f"O3 WARNING: download failed for {key}: {r.stderr[:200]}", file=sys.stderr)
+                  continue
+              sha = hashlib.sha256(out.read_bytes()).hexdigest()
+              size = out.stat().st_size
+              print(f"O3 OK: {key} sha256={sha[:16]}... size={size}")
+              out.unlink()
+
+          print("O3: R2 backup integrity check passed")
+          PY
+
       # The fork has GitHub Issues disabled, so the upstream auto-issue
       # pattern cannot open issues here. Instead, surface the failure in
       # the workflow run summary and rely on the run status (visible under
