@@ -478,6 +478,33 @@ jobs:
               --body "The daily update from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) could not be aligned or verified. The current production deployment was left unchanged. Open the failed **Update deployed EdgeEver** workflow run for details (see the job summary for channel/target/reason), then retry it manually after resolving the problem."
           fi
 
+      # O1: push a Feishu webhook alert on failure so the operator is
+      # notified on their phone within seconds. The webhook URL is a
+      # repository secret; if absent the notification is silently skipped.
+      - name: Notify Feishu on update failure
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          payload = {
+              "msg_type": "text",
+              "content": "[EdgeEver] Update workflow FAILED\nrun: " + run_id + "\n" + run_url
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
+
   # --- Deployment layer (fork-owned) -------------------------------------
   # Runs deploy-remote.sh logic on the GitHub runner after the update job
   # publishes the new commit to main. Builds the worker + web assets,
@@ -642,3 +669,28 @@ jobs:
               --title "${title}" \
               --body "The **Update deployed EdgeEver** workflow's deploy job failed. Production deployment may be partially updated or stale. Open the failed workflow run for the failing step, fix the root cause (build error, D1 migration, secret, or network), and re-run the workflow. If /api/health is down, the live worker is unreachable."
           fi
+
+      # O1: Feishu alert on deploy failure (mirrors the update job's pattern).
+      - name: Notify Feishu on deploy failure
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          payload = {
+              "msg_type": "text",
+              "content": "[EdgeEver] Deploy workflow FAILED\nrun: " + run_id + "\n" + run_url
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
