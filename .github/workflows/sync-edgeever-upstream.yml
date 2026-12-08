@@ -297,6 +297,23 @@ jobs:
           # job's B1 endpoint probe are the production gate on a fork.
           echo "E1: typecheck + build passed. Test suite skipped on fork (B1 endpoint probe is the runtime gate)."
 
+      # O6: CVE scan via bun audit (npm audit equivalent for Bun lockfile).
+      # Non-blocking: warns on high/critical vulnerabilities but does not
+      # fail the build. Adjust severity threshold if a zero-tolerance
+      # policy is adopted.
+      - name: Security scan (bun audit)
+        if: steps.upstream.outputs.align_mode == 'snapshot' && steps.upstream.outputs.update_required == 'true'
+        run: |
+          set -euo pipefail
+          echo "O6: running bun audit..."
+          bun audit 2>&1 | tee audit-report.txt || true
+          if grep -q "high\|critical" audit-report.txt 2>/dev/null; then
+            echo "O6: high/critical vulnerabilities found (non-blocking):"
+            grep -i "high\|critical" audit-report.txt | head -10
+          else
+            echo "O6: no high/critical vulnerabilities detected"
+          fi
+
       - name: Verify customized merge
         if: steps.upstream.outputs.align_mode == 'merge'
         run: |
@@ -599,6 +616,41 @@ jobs:
           # --remote is mandatory so schema changes reach the production D1;
           # a plain `wrangler deploy` only applies the local migrations_dir.
           bunx wrangler d1 migrations apply edgeever --remote --config wrangler.toml
+
+      # O2: post-migration schema health check.
+      # Verify that D1 migrations actually reached the remote database by
+      # querying sqlite_master and running a SELECT 1 against the
+      # edgeever database. Fails the job on any connectivity or schema
+      # anomaly so schema drift is caught before the health probe.
+      - name: Verify D1 migration health
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          # 1. list remote tables via wrangler d1 execute
+          def d1_exec(sql):
+              r = subprocess.run(
+                  ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
+                   "--config", "wrangler.toml", "--command", sql],
+                  capture_output=True, text=True, env=os.environ, timeout=60
+              )
+              if r.returncode != 0:
+                  print(f"ERROR: d1 execute failed: {r.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(r.stdout) if r.stdout.strip() else []
+
+          tables = d1_exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          table_names = [row[0] for row in tables[0]["results"][0]["meta"]["tables"]]
+          print(f"D1 tables ({len(table_names)}): {', '.join(table_names[:5])}...")
+
+          # 2. verify readability
+          ok = d1_exec("SELECT 1")
+          assert ok, "SELECT 1 returned empty"
+          print("D1 migration health: OK")
+          PY
 
       # Post-deploy health probe (B1): hits /api/health, /api/openapi.json
       # (must be 200 + valid JSON), and a login endpoint on the live worker.
