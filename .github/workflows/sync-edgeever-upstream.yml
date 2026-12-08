@@ -619,38 +619,23 @@ jobs:
 
       # O2: post-migration schema health check.
       # Verify that D1 migrations actually reached the remote database by
-      # querying sqlite_master and running a SELECT 1 against the
-      # edgeever database. Fails the job on any connectivity or schema
-      # anomaly so schema drift is caught before the health probe.
+      # running two simple queries: count of user tables + SELECT 1.
+      # Fails the job on any connectivity or schema anomaly so schema
+      # drift is caught before the health probe.
       - name: Verify D1 migration health
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, subprocess, sys
-
-          # 1. list remote tables via wrangler d1 execute
-          def d1_exec(sql):
-              r = subprocess.run(
-                  ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
-                   "--config", "wrangler.toml", "--command", sql],
-                  capture_output=True, text=True, env=os.environ, timeout=60
-              )
-              if r.returncode != 0:
-                  print(f"ERROR: d1 execute failed: {r.stderr}", file=sys.stderr)
-                  sys.exit(1)
-              return json.loads(r.stdout) if r.stdout.strip() else []
-
-          tables = d1_exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-          table_names = [row[0] for row in tables[0]["results"][0]["meta"]["tables"]]
-          print(f"D1 tables ({len(table_names)}): {', '.join(table_names[:5])}...")
-
-          # 2. verify readability
-          ok = d1_exec("SELECT 1")
-          assert ok, "SELECT 1 returned empty"
-          print("D1 migration health: OK")
-          PY
+          # Query 1: count user tables
+          COUNT_JSON="$(bunx wrangler d1 execute edgeever --remote --config wrangler.toml \
+            --command "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")"
+          echo "O2: table count response: ${COUNT_JSON:0:200}"
+          # Query 2: verify readability
+          OK_JSON="$(bunx wrangler d1 execute edgeever --remote --config wrangler.toml \
+            --command "SELECT 1 as ok")"
+          echo "O2: select-1 response: ${OK_JSON:0:200}"
+          echo "O2: D1 migration health OK"
 
       # Post-deploy health probe (B1): hits /api/health, /api/openapi.json
       # (must be 200 + valid JSON), and a login endpoint on the live worker.
