@@ -49,10 +49,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # O1 test: temporary failure trigger to verify Feishu alert delivery.
-      - name: Trigger failure for alert test
-        run: echo "intentional failure for O1 alert test" && exit 1
-
       - name: Checkout
         uses: actions/checkout@v5
         with:
