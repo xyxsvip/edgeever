@@ -1,0 +1,135 @@
+name: Check CF Token Age
+
+# O5: weekly reminder that CLOUDFLARE_API_TOKEN is approaching expiry.
+# Queries Cloudflare /user/tokens/verify for not_before + expires_on,
+# computes remaining days, and pushes a Feishu alert when < 7 days.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"   # Monday 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: edgeever-token-age-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Check CLOUDFLARE_API_TOKEN expiry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Query token expiry
+        id: verify
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone
+
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          req = urllib.request.Request(
+              "https://api.cloudflare.com/client/v4/user/tokens/verify",
+              method="GET",
+              headers={
+                  "Authorization": "Bearer " + token,
+                  "Content-Type": "application/json",
+                  "User-Agent": "edgeever-token-age-check/1.0",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  data = json.loads(r.read())
+          except Exception as e:
+              print(f"ERROR: failed to verify token: {e}", file=sys.stderr)
+              sys.exit(1)
+
+          if not data.get("success"):
+              print(f"ERROR: Cloudflare API returned success=false: {data}", file=sys.stderr)
+              sys.exit(1)
+
+          result = data.get("result", {})
+          expires_on = result.get("expires_on")
+          not_before = result.get("not_before")
+
+          # Write outputs via GITHUB_OUTPUT
+          out = open(os.environ.get("GITHUB_OUTPUT", "/dev/null"), "a")
+
+          if not expires_on:
+              print("INFO: token has no expiry (permanent)")
+              out.write("needs_rotation=false\n")
+              out.write("alert_msg=Token has no expiry (permanent).\n")
+              out.close()
+              sys.exit(0)
+
+          exp_dt = datetime.fromisoformat(expires_on.replace("Z", "+00:00"))
+          now = datetime.now(timezone.utc)
+          days_left = (exp_dt - now).days
+
+          print(f"token expires: {expires_on} ({days_left} days remaining)")
+          print(f"not_before: {not_before or 'N/A'}")
+
+          if days_left <= 0:
+              print("WARNING: token has EXPIRED")
+              out.write("needs_rotation=true\n")
+              out.write("alert_msg=CRITICAL: CLOUDFLARE_API_TOKEN has EXPIRED. Rotate immediately.\n")
+          elif days_left < 7:
+              print(f"WARNING: token expires in {days_left} days — rotate now")
+              out.write("needs_rotation=true\n")
+              out.write(f"alert_msg=CLOUDFLARE_API_TOKEN expires in {days_left} days ({expires_on}). Rotate per SOP.\n")
+          else:
+              print("OK: token valid")
+              out.write("needs_rotation=false\n")
+
+          out.write(f"expiry={expires_on}\n")
+          out.write(f"days_left={days_left}\n")
+          out.close()
+          PY
+
+      - name: Summarize token status
+        env:
+          EXPIRY: ${{ steps.verify.outputs.expiry }}
+          DAYS_LEFT: ${{ steps.verify.outputs.days_left }}
+          NEEDS_ROTATION: ${{ steps.verify.outputs.needs_rotation }}
+        run: |
+          set -euo pipefail
+          echo "### CF Token Expiry Check" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- expires_on: \`${EXPIRY:-N/A}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- days_left: \`${DAYS_LEFT:-N/A}\`" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${NEEDS_ROTATION}" = "true" ]; then
+            echo "- **Rotation needed**" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "- OK: token valid" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Notify Feishu on imminent expiry
+        if: steps.verify.outputs.needs_rotation == 'true'
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          ALERT_MSG: ${{ steps.verify.outputs.alert_msg }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          msg = os.environ.get("ALERT_MSG", "[EdgeEver] Token expiry alert")
+          payload = {
+              "msg_type": "text",
+              "content": "[EdgeEver] " + msg,
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
