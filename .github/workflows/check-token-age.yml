@@ -115,17 +115,27 @@ jobs:
         continue-on-error: true
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
           ALERT_MSG: ${{ steps.verify.outputs.alert_msg }}
         run: |
           set -euo pipefail
           : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
           python3 - <<'PY'
-          import json, os, urllib.request
+          import base64, hashlib, hmac, json, os, time, urllib.request
           webhook = os.environ["FEISHU_WEBHOOK"]
+          secret = os.environ["FEISHU_SECRET"]
           msg = os.environ.get("ALERT_MSG", "[EdgeEver] Token expiry alert")
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + secret
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
           payload = {
+              "timestamp": ts,
+              "sign": sign,
               "msg_type": "text",
-              "content": "[EdgeEver] " + msg,
+              "content": {"text": "[EdgeEver] " + msg},
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
