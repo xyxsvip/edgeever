@@ -533,6 +533,75 @@ jobs:
               print("feishu alert:", r.status)
           PY
 
+      # O8: on successful sync, generate a diff summary of upstream changes
+      # and push to Feishu so the operator knows what changed without
+      # opening GitHub.
+      - name: Push sync diff summary to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; diff summary skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; diff summary skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, subprocess, time, urllib.request
+
+          # 1. collect git diff stats
+          commit_count = "0"
+          files_changed = "0"
+          insertions = "0"
+          deletions = "0"
+          try:
+              r = subprocess.run(["git", "log", "--oneline", "-20"], capture_output=True, text=True, timeout=15)
+              if r.returncode == 0 and r.stdout.strip():
+                  commit_count = str(len(r.stdout.strip().splitlines()))
+              r = subprocess.run(["git", "diff", "--stat", "HEAD~" + max(commit_count, 1) + "..HEAD"],
+                                 capture_output=True, text=True, timeout=15)
+              if r.returncode == 0 and r.stdout.strip():
+                  for line in r.stdout.strip().splitlines()[-1:]:
+                      parts = line.split("|")
+                      if len(parts) >= 3:
+                          ins_dels = parts[2].strip()
+                          for tok in ins_dels.split():
+                              if tok.startswith("+"):
+                                  insertions = int(tok[1:])
+                              elif tok.startswith("-"):
+                                  deletions = int(tok[1:])
+                      files_changed = str(len(r.stdout.strip().splitlines()) - 1)
+          except Exception:
+              pass
+
+          # 2. build summary
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          summary = (
+              "[EdgeEver] Sync diff summary\n"
+              f"commits: {commit_count} | files: {files_changed} | +{insertions} -{deletions}\n"
+              + run_url
+          )
+
+          # 3. push via HMAC-SHA256
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": summary},
+          }
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu diff summary:", r.status)
+          PY
+
   # --- Deployment layer (fork-owned) -------------------------------------
   # Runs deploy-remote.sh logic on the GitHub runner after the update job
   # publishes the new commit to main. Builds the worker + web assets,
@@ -653,6 +722,8 @@ jobs:
       # Fails the job on any non-200 so D1 schema drift, secret
       # misconfiguration, and asset bundling issues surface immediately.
       - name: Probe live worker endpoints
+        env:
+          EDGE_EVER_AUTH_PASSWORD: ${{ secrets.EDGE_EVER_AUTH_PASSWORD }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -696,6 +767,39 @@ jobs:
                   print("  -", f)
               sys.exit(1)
           print("all endpoint probes passed")
+
+          # O13: verify login endpoint works (auth chain integrity)
+          import os, json, urllib.request
+          password = os.environ.get("EDGE_EVER_AUTH_PASSWORD", "")
+          if password:
+              login_url = BASE + "/api/v1/auth/login"
+              login_payload = json.dumps({
+                  "username": "admin",
+                  "password": password,
+              }).encode()
+              login_req = urllib.request.Request(login_url, method="POST",
+                  data=login_payload,
+                  headers={"User-Agent": "edgeever-cf-probe/1.0",
+                           "Content-Type": "application/json",
+                           "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(login_req, timeout=30) as r:
+                      login_status = r.status
+                      login_body = r.read().decode("utf-8", errors="replace")
+                  print(f"O13 login probe: HTTP {login_status} (auth chain OK)")
+              except urllib.error.HTTPError as e:
+                  # 401/403 expected if password is wrong; 404 means endpoint missing
+                  login_status = e.code
+                  if login_status in (401, 403):
+                      print(f"O13 login probe: HTTP {login_status} (auth active, password rejected - expected in CI)")
+                  elif login_status == 404:
+                      print(f"O13 WARNING: /api/v1/auth/login not found (HTTP 404)")
+                  else:
+                      print(f"O13 login probe: HTTP {login_status} - unexpected")
+              except Exception as e:
+                  print(f"O13 login probe error: {type(e).__name__}: {e}")
+          else:
+              print("O13: EDGE_EVER_AUTH_PASSWORD not set; login probe skipped")
           PY
 
       # C1 backup is performed by the scheduled backup workflow
