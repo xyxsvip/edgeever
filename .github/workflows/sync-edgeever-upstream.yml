@@ -496,24 +496,35 @@ jobs:
           fi
 
       # O1: push a Feishu webhook alert on failure so the operator is
-      # notified on their phone within seconds. The webhook URL is a
-      # repository secret; if absent the notification is silently skipped.
+      # notified on their phone within seconds. The webhook URL + signing
+      # secret are repository secrets; if absent the notification is
+      # silently skipped.
       - name: Notify Feishu on update failure
         if: failure()
         continue-on-error: true
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
         run: |
           set -euo pipefail
           : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
           python3 - <<'PY'
-          import json, os, urllib.request
+          import base64, hashlib, hmac, json, os, time, urllib.request
           webhook = os.environ["FEISHU_WEBHOOK"]
+          secret = os.environ["FEISHU_SECRET"]
           run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
           run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + secret
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
           payload = {
+              "timestamp": ts,
+              "sign": sign,
               "msg_type": "text",
-              "content": "[EdgeEver] Update workflow FAILED\nrun: " + run_id + "\n" + run_url
+              "content": {"text": "[EdgeEver] Update workflow FAILED\nrun: " + run_id + "\n" + run_url},
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
@@ -713,17 +724,27 @@ jobs:
         continue-on-error: true
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
         run: |
           set -euo pipefail
           : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
           python3 - <<'PY'
-          import json, os, urllib.request
+          import base64, hashlib, hmac, json, os, time, urllib.request
           webhook = os.environ["FEISHU_WEBHOOK"]
+          secret = os.environ["FEISHU_SECRET"]
           run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
           run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + secret
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
           payload = {
+              "timestamp": ts,
+              "sign": sign,
               "msg_type": "text",
-              "content": "[EdgeEver] Deploy workflow FAILED\nrun: " + run_id + "\n" + run_url
+              "content": {"text": "[EdgeEver] Deploy workflow FAILED\nrun: " + run_id + "\n" + run_url},
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
