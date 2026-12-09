@@ -1,0 +1,166 @@
+name: R2 Backup Restore Drill
+
+# O11: monthly restore drill — download the most recent D1 backup from R2,
+# load it into a local SQLite database, and verify table integrity.
+# Ensures backups are actually restorable, not just stored.
+
+on:
+  schedule:
+    - cron: "17 3 1 * *"   # 1st of month 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-restore-drill
+  cancel-in-progress: false
+
+jobs:
+  drill:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Download + restore + verify D1 backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Download latest backup from R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request, urllib.parse, urllib.error
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          def cf(url, method="GET", data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = urllib.request.Request(url, method=method, data=body,
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else {}
+          acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          bucket = "edgeever-backups"
+          cursor = ""
+          keys = []
+          while True:
+              qs = "?limit=1000"
+              if cursor:
+                  qs += "&cursor=" + urllib.parse.quote(cursor)
+              try:
+                  r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("O11: R2 backup bucket empty or not yet created; skipping drill")
+                      pathlib.Path("SKIP_DRILL").write_text("1")
+                      raise SystemExit(0)
+                  raise
+              for o in r.get("result", {}).get("objects", []):
+                  if o["key"].endswith(".sql"):
+                      keys.append(o["key"])
+              cursor = r.get("result", {}).get("cursor")
+              if not cursor or not r["result"].get("truncated"):
+                  break
+          if not keys:
+              print("O11: no .sql backups found in R2; skipping drill")
+              pathlib.Path("SKIP_DRILL").write_text("1")
+              raise SystemExit(0)
+          keys.sort(reverse=True)
+          latest = keys[0]
+          print(f"O11: downloading {latest}")
+          # Download via wrangler (remote mode)
+          import subprocess
+          r = subprocess.run(
+              ["bunx", "wrangler", "r2", "object", "get", f"{bucket}/{latest}",
+               "--output", "restore-drill.sql", "--remote", "--config", "wrangler.toml"],
+              capture_output=True, text=True, env=os.environ, timeout=120
+          )
+          if r.returncode != 0:
+              print(f"O11 ERROR: download failed: {r.stderr}", file=__import__("sys").stderr)
+              raise SystemExit(1)
+          size = pathlib.Path("restore-drill.sql").stat().st_size
+          print(f"O11: downloaded {size} bytes")
+          PY
+
+      - name: Restore into local SQLite + verify
+        run: |
+          set -euo pipefail
+          if [ -f "SKIP_DRILL" ]; then
+            echo "O11: drill skipped (no backups available)"
+            exit 0
+          fi
+          echo "O11: restoring into local SQLite..."
+          python3 - <<'PY'
+          import pathlib, sqlite3, sys
+          sql = pathlib.Path("restore-drill.sql").read_text()
+          conn = sqlite3.connect("restore-drill.db")
+          try:
+              conn.executescript(sql)
+              conn.commit()
+              tables = [row[0] for row in conn.execute(
+                  "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+              )]
+              print(f"O11: restored {len(tables)} tables into SQLite")
+              print(f"O11: tables: {', '.join(tables[:10])}{'...' if len(tables) > 10 else ''}")
+              # Verify each table is queryable
+              for t in tables:
+                  count = conn.execute(f"SELECT COUNT(*) FROM [{t}]").fetchone()[0]
+                  print(f"  {t}: {count} rows")
+              print("O11: restore drill PASSED")
+          except Exception as e:
+              print(f"O11: restore drill FAILED: {e}", file=sys.stderr)
+              sys.exit(1)
+          finally:
+              conn.close()
+          PY
+
+      - name: Report drill result
+        run: |
+          set -euo pipefail
+          if [ -f "SKIP_DRILL" ]; then
+            echo "### O11 Restore Drill: SKIPPED" >> "${GITHUB_STEP_SUMMARY}"
+            echo "No R2 backups available yet." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "### O11 Restore Drill: PASSED" >> "${GITHUB_STEP_SUMMARY}"
+            echo "Latest backup restored into local SQLite successfully." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      # O1: Feishu alert on drill failure
+      - name: Notify Feishu on drill failure
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, time, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          secret = os.environ["FEISHU_SECRET"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + secret
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": "[EdgeEver] R2 restore drill FAILED\nrun: " + run_id + "\n" + run_url},
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
