@@ -520,11 +520,25 @@ jobs:
           sign = base64.b64encode(
               hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
           ).decode("utf-8")
+          # O9: interactive card with severity levels
           payload = {
               "timestamp": ts,
               "sign": sign,
-              "msg_type": "text",
-              "content": {"text": "[EdgeEver] Update workflow FAILED\nrun: " + run_id + "\n" + run_url},
+              "msg_type": "interactive",
+              "card": {
+                  "header": {"title": {"tag": "plain_text", "content": "🔴 EdgeEver Update FAILED"},
+                             "template": "red"},
+                  "elements": [
+                      {"tag": "div", "fields": [
+                          {"is_short": True, "text": {"tag": "lark_md", "content": "**Severity**\nCRITICAL"}},
+                          {"is_short": True, "text": {"tag": "lark_md", "content": f"**Run**\n[{run_id}]({run_url})"}},
+                      ]},
+                      {"tag": "hr"},
+                      {"tag": "div", "text": {"tag": "lark_md",
+                          "content": f"Update workflow 失败。生产 Worker 未受影响，但上游同步已中断。\n[查看 Run]({run_url})"}},
+                      {"tag": "note", "elements": [{"tag": "plain_text", "content": "EdgeEver O9 | CRITICAL | " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}]},
+                  ],
+              },
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
@@ -952,11 +966,25 @@ jobs:
           sign = base64.b64encode(
               hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
           ).decode("utf-8")
+          # O9: interactive card, CRITICAL for deploy failure
           payload = {
               "timestamp": ts,
               "sign": sign,
-              "msg_type": "text",
-              "content": {"text": "[EdgeEver] Deploy workflow FAILED\nrun: " + run_id + "\n" + run_url},
+              "msg_type": "interactive",
+              "card": {
+                  "header": {"title": {"tag": "plain_text", "content": "🔴 EdgeEver Deploy FAILED"},
+                             "template": "red"},
+                  "elements": [
+                      {"tag": "div", "fields": [
+                          {"is_short": True, "text": {"tag": "lark_md", "content": "**Severity**\nCRITICAL"}},
+                          {"is_short": True, "text": {"tag": "lark_md", "content": f"**Run**\n[{run_id}]({run_url})"}},
+                      ]},
+                      {"tag": "hr"},
+                      {"tag": "div", "text": {"tag": "lark_md",
+                          "content": f"Deploy 失败，O14 自动回滚已触发（如适用）。生产 Worker 可能处于旧版本。\n[查看 Run]({run_url})"}},
+                      {"tag": "note", "elements": [{"tag": "plain_text", "content": "EdgeEver O9 | CRITICAL | " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}]},
+                  ],
+              },
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
