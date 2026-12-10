@@ -270,11 +270,16 @@ jobs:
             --config wrangler.toml
 
           # Prune: list existing backups newest-first and delete beyond KEEP.
+          # O17: on the 1st of each month, preserve one "monthly anchor" backup
+          # (the oldest one in the current retention window) by copying it to
+          # a key with `.monthly` suffix. This extends the disaster-recovery
+          # window from 7 days to 30 days without increasing R2 cost.
           # Tolerates a 404 on the list endpoint — a brand-new bucket with
           # no objects yet may return 404 (no list endpoint available yet),
           # in which case there is nothing to prune.
           python3 - <<'PY'
           import json, os, urllib.request, urllib.parse, urllib.error
+          from datetime import datetime, timezone
           token = os.environ["CLOUDFLARE_API_TOKEN"]
           keep = int(os.environ["KEEP"])
           bucket = os.environ["bucket"]
@@ -310,14 +315,53 @@ jobs:
                   break
           if not list_failed:
               keys.sort(reverse=True)
-              for old in keys[keep:]:
+              # O17: monthly anchor — on the 1st of each month, save the
+              # oldest surviving backup (keys[-1] after sort = oldest)
+              # as a .monthly copy before pruning.
+              today = datetime.now(timezone.utc)
+              is_monthly = today.day == 1
+              if is_monthly and keys:
+                  oldest = keys[-1]  # oldest .sql backup
+                  monthly_key = oldest.replace(".sql", ".monthly.sql")
+                  # Check if a monthly anchor already exists for this month
+                  month_prefix = oldest[:7]  # "YYYY-MM"
+                  has_monthly = any(k.startswith(month_prefix) and k.endswith(".monthly.sql") for k in keys)
+                  if not has_monthly:
+                      print(f"O17: saving monthly anchor for {month_prefix} (from {oldest})")
+                      try:
+                          r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(oldest)}")
+                          obj = json.load(r)
+                          # Download via API (stream)
+                          import io
+                          import urllib.request as ur
+                          dl_req = ur.Request(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(oldest)}",
+                              headers={"Authorization": "Bearer " + token})
+                          with ur.urlopen(dl_req, timeout=120) as dl_r:
+                              obj_bytes = dl_r.read()
+                          # Upload the monthly copy
+                          up_req = ur.Request(
+                              f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(monthly_key)}",
+                              method="PUT", data=obj_bytes,
+                              headers={"Authorization": "Bearer " + token,
+                                       "Content-Type": "application/octet-stream"})
+                          with ur.urlopen(up_req, timeout=120) as up_r:
+                              print(f"O17: monthly anchor uploaded -> {monthly_key} ({up_r.status})")
+                          # Add to keys so it's not pruned
+                          keys.append(monthly_key)
+                      except Exception as e:
+                          print(f"O17: monthly anchor copy failed (non-fatal): {e}")
+              # Prune: keep latest `keep` .sql + any .monthly files
+              sql_keys = [k for k in keys if not k.endswith(".monthly.sql")]
+              sql_keys.sort(reverse=True)
+              for old in sql_keys[keep:]:
                   try:
                       cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(old)}",
                          method="DELETE")
                       print("deleted", old)
                   except urllib.error.HTTPError as e:
                       print(f"WARNING: failed to delete {old}: HTTP {e.code}")
-              print(f"retained {min(len(keys), keep)} of {len(keys)} backups")
+              monthly_keys = [k for k in keys if k.endswith(".monthly.sql")]
+              print(f"retained {min(len(sql_keys), keep)} of {len(sql_keys)} daily backups + {len(monthly_keys)} monthly anchors")
           PY
 
       # O3: R2 backup integrity check — download the most recent 3 backups,
