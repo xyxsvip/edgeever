@@ -855,6 +855,57 @@ jobs:
           print("O7: worker warmed up")
           PY
 
+      # O20: record the deployed version in the D1 worker_versions table.
+      # This enables O14 rollback to query the last-known-good version
+      # and audit trail for deploy history. The table is auto-created
+      # on first use (CREATE TABLE IF NOT EXISTS).
+      - name: Record deploy version in D1 (O20)
+        if: success()
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          commit_sha = os.environ.get("GITHUB_SHA", "unknown")
+          commit_short = commit_sha[:8]
+          ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+          run_id = os.environ.get("GITHUB_RUN_ID", "0")
+
+          def d1_exec(sql):
+              r = subprocess.run(
+                  ["bunx", "wrangler", "d1", "execute", "edgeever",
+                   "--remote", "--command", sql],
+                  capture_output=True, text=True, env=os.environ, timeout=120
+              )
+              if r.returncode != 0:
+                  print(f"O20: d1 execute failed: {r.stderr[:300]}")
+                  return None
+              return r.stdout.strip()
+
+          # 1. ensure table exists
+          d1_exec("CREATE TABLE IF NOT EXISTS worker_versions ("
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " commit_sha TEXT NOT NULL,"
+                  " deployed_at TEXT NOT NULL,"
+                  " github_run_id TEXT,"
+                  " note TEXT)"
+                  ")")
+
+          # 2. insert version record
+          result = d1_exec(
+              f"INSERT INTO worker_versions (commit_sha, deployed_at, github_run_id, note) "
+              f"VALUES ('{commit_short}', '{ts_iso}', '{run_id}', 'O20 deploy record')"
+          )
+          print(f"O20: version {commit_short} recorded at {ts_iso} (run {run_id})")
+
+          # 3. show last 5 versions
+          last5 = d1_exec("SELECT commit_sha, deployed_at, github_run_id FROM worker_versions ORDER BY id DESC LIMIT 5")
+          print(f"O20: last 5 versions:\n{last5[:500] if last5 else 'N/A'}")
+          PY
+
       # O14: auto-rollback if the health probe above failed.
       # Calls CF API to roll back to the previously-captured deployment id,
       # then pushes a Feishu alert. Uses `continue-on-error` so a rollback
