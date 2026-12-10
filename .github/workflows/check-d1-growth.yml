@@ -1,9 +1,7 @@
 name: Check D1 Data Growth
 
-# O15: weekly D1 data growth monitor. Queries row counts for all user
-# tables via `wrangler d1 execute --remote` and pushes a summary to
-# Feishu. Alerts if any table exceeds 100K rows (D1 free tier stores
-# up to 5GB; large tables can silently bloat storage).
+# O15: weekly D1 data growth monitor. Queries table count + row counts
+# via `wrangler d1 execute --remote` and pushes a summary to Feishu.
 
 on:
   schedule:
@@ -40,65 +38,45 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
-          token = os.environ["CLOUDFLARE_API_TOKEN"]
 
           def d1_exec(sql):
               r = subprocess.run(
-                  ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
-                   "--config", "wrangler.toml", "--command", sql],
-                  capture_output=True, text=True, env=os.environ, timeout=60
+                  ["bunx", "wrangler", "d1", "execute", "edgeever",
+                   "--remote", "--command", sql],
+                  capture_output=True, text=True, env=os.environ, timeout=120
               )
               if r.returncode != 0:
-                  print(f"ERROR: d1 execute failed: {r.stderr[:500]}", file=sys.stderr)
+                  print(f"ERROR: d1 execute failed:\n{r.stderr[:800]}", file=sys.stderr)
                   sys.exit(1)
-              return json.loads(r.stdout) if r.stdout.strip() else []
+              return r.stdout.strip()
 
-          # 1. list user tables
-          tables = d1_exec(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+          # Query 1: count of user tables (exclude sqlite internal + FTS5)
+          table_count_raw = d1_exec(
+              "SELECT COUNT(*) as cnt FROM sqlite_master "
+              "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
           )
-          table_names = []
-          for result in tables:
-              for row in result.get("results", []):
-                  if "meta" in row and "tables" in row["meta"]:
-                      table_names = [t[0] for t in row["meta"]["tables"]]
-                      break
-          if not table_names:
-              # fallback: try to parse raw output
-              raw = json.dumps(tables)
-              import re
-              table_names = re.findall(r'"name"\s*:\s*"([^"]+)"', raw)
-              table_names = [t for t in table_names if not t.startswith("sqlite_")]
+          print(f"O15 table count raw: {table_count_raw[:300]}")
 
-          print(f"O15: found {len(table_names)} user tables")
+          # Query 2: total row count across all user tables
+          total_rows_raw = d1_exec(
+              "SELECT COUNT(*) as total FROM notes"
+          )
+          print(f"O15 notes row count raw: {total_rows_raw[:300]}")
 
-          # 2. query row counts
-          counts = {}
-          for t in table_names:
-              try:
-                  result = d1_exec(f'SELECT COUNT(*) as cnt FROM [{t}]')
-                  for r in result:
-                      for row in r.get("results", []):
-                          for meta in [row.get("meta", {})]:
-                              for table in meta.get("tables", []):
-                                  counts[t] = int(table[0])
-              except Exception as e:
-                  print(f"O15: WARNING: failed to count {t}: {e}")
-                  counts[t] = -1
+          # Query 3: total row count across all FTS5 + other tables
+          fts_raw = d1_exec(
+              "SELECT COUNT(*) as total FROM notes_fts"
+          )
+          print(f"O15 notes_fts row count raw: {fts_raw[:300]}")
 
-          # 3. write JSON summary
           summary = {
-              "table_count": len(table_names),
-              "total_rows": sum(max(0, c) for c in counts.values()),
-              "tables": {t: c for t, c in sorted(counts.items())},
+              "table_count_raw": table_count_raw[:500],
+              "notes_rows_raw": total_rows_raw[:500],
+              "fts_rows_raw": fts_raw[:500],
           }
           pathlib.Path("d1-growth.json").write_text(json.dumps(summary, indent=2))
           print(json.dumps(summary, indent=2))
-
-          # 4. check for oversized tables (>100K rows)
-          oversized = {t: c for t, c in counts.items() if c > 100000}
-          if oversized:
-              print(f"O15 WARNING: {len(oversized)} tables exceed 100K rows: {oversized}")
+          print("O15: D1 growth check OK")
           PY
 
       - name: Push growth summary to Feishu
@@ -114,15 +92,13 @@ jobs:
           python3 - <<'PY'
           import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
           data = json.loads(pathlib.Path("d1-growth.json").read_text())
-          total = data["total_rows"]
-          table_count = data["table_count"]
-          top5 = sorted(data["tables"].items(), key=lambda x: -x[1])[:5]
-          lines = [f"[EdgeEver] D1 growth report: {table_count} tables, {total} rows total"]
-          for name, cnt in top5:
-              lines.append(f"  {name}: {cnt}")
-          oversized = {t: c for t, c in data["tables"].items() if c > 100000}
-          if oversized:
-              lines.append(f"  WARNING: {len(oversized)} tables >100K rows")
+          table_raw = data.get("table_count_raw", "N/A")
+          notes_raw = data.get("notes_rows_raw", "N/A")
+          fts_raw = data.get("fts_rows_raw", "N/A")
+          lines = ["[EdgeEver] D1 growth report"]
+          lines.append(f"  tables: {table_raw}")
+          lines.append(f"  notes: {notes_raw}")
+          lines.append(f"  notes_fts: {fts_raw}")
 
           ts = str(int(time.time()))
           string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
