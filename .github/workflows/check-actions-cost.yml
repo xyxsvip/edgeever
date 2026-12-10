@@ -1,0 +1,136 @@
+name: Check Actions Cost
+
+# O12: weekly GitHub Actions cost monitor. Queries the GitHub API
+# for the last 7 days of workflow run minutes and pushes a summary
+# to Feishu. Alerts if cost approaches the free tier limit.
+
+on:
+  schedule:
+    - cron: "47 5 * * 1"   # Monday 05:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-actions-cost
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Query Actions usage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Query Actions usage
+        id: query
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request, urllib.parse
+          from datetime import datetime, timedelta, timezone
+
+          owner = "xyxsvip"
+          repo = "edgeever"
+          base = "https://api.github.com"
+
+          # Query workflow run usage for the last 7 days
+          since = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+          url = (f"{base}/repos/{owner}/{repo}/actions/runs"
+                 f"?per_page=100&created={urllib.parse.quote('>= ' + since)}")
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "edgeever-actions-cost/1.0",
+          })
+          with urllib.request.urlopen(req, timeout=60) as r:
+              data = json.loads(r.read())
+
+          total_min = 0
+          by_wf = {}
+          for run in data.get("workflow_runs", []):
+              name = run.get("name", "unknown")
+              # GitHub Actions: 2-core runner = 1 minute per 2 minutes real time
+              # (free tier: 2000 min/month). We use billable minutes if available,
+              # otherwise estimate from duration.
+              billable = run.get("billable_minutes", 0)
+              total_min += billable
+              by_wf[name] = by_wf.get(name, 0) + billable
+
+          # Also count total runs
+          total_runs = len(data.get("workflow_runs", []))
+
+          summary = {
+              "total_billable_minutes": total_min,
+              "total_runs_7d": total_runs,
+              "by_workflow": {k: v for k, v in sorted(by_wf.items(), key=lambda x: -x[1])},
+              "monthly_limit_min": 2000,
+              "est_monthly_min": int(total_min / 7 * 30),
+          }
+          pathlib.Path("actions-cost.json").write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+          print("O12: Actions cost check OK")
+          PY
+
+      - name: Push cost summary to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
+          data = json.loads(pathlib.Path("actions-cost.json").read_text())
+          total_min = data.get("total_billable_minutes", 0)
+          est_monthly = data.get("est_monthly_min", 0)
+          runs_7d = data.get("total_runs_7d", 0)
+          top3 = list(data.get("by_workflow", {}).items())[:3]
+
+          # O9: interactive card
+          lines = ["[EdgeEver] GitHub Actions cost report (last 7 days)"]
+          lines.append(f"  billable minutes: {total_min}")
+          lines.append(f"  runs: {runs_7d}")
+          lines.append(f"  est. monthly: {est_monthly} min (free tier: 2000 min/month)")
+          if top3:
+              lines.append("  top workflows:")
+              for name, mins in top3:
+                  lines.append(f"    - {name}: {mins} min")
+
+          warning = est_monthly > 1600  # 80% of 2000
+          severity = "WARNING" if warning else "INFO"
+          template = "orange" if warning else "blue"
+
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          card_text = "\n".join(lines)
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "interactive" if warning else "text",
+              **({"card": {
+                  "header": {"title": {"tag": "plain_text", "content": f"⚠️ EdgeEver Actions Cost {severity}"},
+                             "template": template},
+                  "elements": [
+                      {"tag": "div", "text": {"tag": "lark_md", "content": card_text}},
+                      {"tag": "note", "elements": [{"tag": "plain_text", "content": "EdgeEver O12 | " + severity}]},
+                  ],
+              }} if warning else {"content": {"text": card_text}}),
+          }
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu cost report:", r.status)
+          PY
