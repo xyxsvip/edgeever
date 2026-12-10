@@ -6,8 +6,12 @@ name: Update deployed EdgeEver
 # The rare customized Fork must explicitly opt in to merge preservation.
 
 on:
+  # O19: sync every 4 hours instead of once daily. The upstream snapshot
+  # mechanism is idempotent — if nothing changed, the run completes in
+  # ~30s without touching production. This keeps the fork fresh while
+  # the 4h cadence limits GitHub Actions cost to ~6 runs/day.
   schedule:
-    - cron: "17 2 * * *"
+    - cron: "17 */4 * * *"   # every 4 hours at :17
   workflow_dispatch:
     inputs:
       channel:
