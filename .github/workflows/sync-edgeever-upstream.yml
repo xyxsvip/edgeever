@@ -806,6 +806,29 @@ jobs:
       # (backup-d1.yml) which runs independently on a daily timer; the
       # probe here focuses on deploy-correctness only.
 
+      # O7: warm up the worker after deploy to reduce cold-start latency
+      # on the first real user request. Three sequential /api/health
+      # requests keep the V8 isolate alive for the next ~15 min.
+      - name: Warm up worker (O7)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import time, urllib.request
+          BASE = "https://edgeever.cfvip0000.workers.dev"
+          for i in range(3):
+              t0 = time.time()
+              try:
+                  req = urllib.request.Request(BASE + "/api/health",
+                      headers={"User-Agent": "edgeever-warmup/1.0"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      elapsed_ms = int((time.time() - t0) * 1000)
+                      print(f"O7 warmup {i+1}/3: HTTP {r.status} ({elapsed_ms}ms)")
+              except Exception as e:
+                  print(f"O7 warmup {i+1}/3 failed: {e}")
+              time.sleep(2)
+          print("O7: worker warmed up")
+          PY
+
       # Auto-file a GitHub issue if any deploy step failed. Mirrors the
       # update job's "Report an update failure" pattern but scoped to the
       # deploy job so a production incident is immediately visible.
