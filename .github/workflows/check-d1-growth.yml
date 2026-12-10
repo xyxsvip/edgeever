@@ -1,0 +1,143 @@
+name: Check D1 Data Growth
+
+# O15: weekly D1 data growth monitor. Queries row counts for all user
+# tables via `wrangler d1 execute --remote` and pushes a summary to
+# Feishu. Alerts if any table exceeds 100K rows (D1 free tier stores
+# up to 5GB; large tables can silently bloat storage).
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"   # Monday 05:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-d1-growth
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Query D1 table row counts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Query table row counts
+        id: query
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+
+          def d1_exec(sql):
+              r = subprocess.run(
+                  ["bunx", "wrangler", "d1", "execute", "edgeever", "--remote",
+                   "--config", "wrangler.toml", "--command", sql],
+                  capture_output=True, text=True, env=os.environ, timeout=60
+              )
+              if r.returncode != 0:
+                  print(f"ERROR: d1 execute failed: {r.stderr[:500]}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(r.stdout) if r.stdout.strip() else []
+
+          # 1. list user tables
+          tables = d1_exec(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+          )
+          table_names = []
+          for result in tables:
+              for row in result.get("results", []):
+                  if "meta" in row and "tables" in row["meta"]:
+                      table_names = [t[0] for t in row["meta"]["tables"]]
+                      break
+          if not table_names:
+              # fallback: try to parse raw output
+              raw = json.dumps(tables)
+              import re
+              table_names = re.findall(r'"name"\s*:\s*"([^"]+)"', raw)
+              table_names = [t for t in table_names if not t.startswith("sqlite_")]
+
+          print(f"O15: found {len(table_names)} user tables")
+
+          # 2. query row counts
+          counts = {}
+          for t in table_names:
+              try:
+                  result = d1_exec(f'SELECT COUNT(*) as cnt FROM [{t}]')
+                  for r in result:
+                      for row in r.get("results", []):
+                          for meta in [row.get("meta", {})]:
+                              for table in meta.get("tables", []):
+                                  counts[t] = int(table[0])
+              except Exception as e:
+                  print(f"O15: WARNING: failed to count {t}: {e}")
+                  counts[t] = -1
+
+          # 3. write JSON summary
+          summary = {
+              "table_count": len(table_names),
+              "total_rows": sum(max(0, c) for c in counts.values()),
+              "tables": {t: c for t, c in sorted(counts.items())},
+          }
+          pathlib.Path("d1-growth.json").write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+
+          # 4. check for oversized tables (>100K rows)
+          oversized = {t: c for t, c in counts.items() if c > 100000}
+          if oversized:
+              print(f"O15 WARNING: {len(oversized)} tables exceed 100K rows: {oversized}")
+          PY
+
+      - name: Push growth summary to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
+          data = json.loads(pathlib.Path("d1-growth.json").read_text())
+          total = data["total_rows"]
+          table_count = data["table_count"]
+          top5 = sorted(data["tables"].items(), key=lambda x: -x[1])[:5]
+          lines = [f"[EdgeEver] D1 growth report: {table_count} tables, {total} rows total"]
+          for name, cnt in top5:
+              lines.append(f"  {name}: {cnt}")
+          oversized = {t: c for t, c in data["tables"].items() if c > 100000}
+          if oversized:
+              lines.append(f"  WARNING: {len(oversized)} tables >100K rows")
+
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": "\n".join(lines)},
+          }
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu growth report:", r.status)
+          PY
