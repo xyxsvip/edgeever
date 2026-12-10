@@ -36,42 +36,30 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess, sys
-
-          def d1_exec(sql):
-              r = subprocess.run(
-                  ["bunx", "wrangler", "d1", "execute", "edgeever",
-                   "--remote", "--command", sql],
-                  capture_output=True, text=True, env=os.environ, timeout=120
-              )
-              if r.returncode != 0:
-                  print(f"ERROR: d1 execute failed:\n{r.stderr[:800]}", file=sys.stderr)
-                  sys.exit(1)
-              return r.stdout.strip()
-
           # Query 1: count of user tables (exclude sqlite internal + FTS5)
-          table_count_raw = d1_exec(
-              "SELECT COUNT(*) as cnt FROM sqlite_master "
-              "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-          )
-          print(f"O15 table count raw: {table_count_raw[:300]}")
+          TABLE_COUNT_RAW=$(bunx wrangler d1 execute edgeever --remote \
+            --command "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'" \
+            2>&1 | tail -20 || true)
+          echo "O15 table count raw: $TABLE_COUNT_RAW"
 
-          # Query 2: total row count across all user tables
-          total_rows_raw = d1_exec(
-              "SELECT COUNT(*) as total FROM notes"
-          )
-          print(f"O15 notes row count raw: {total_rows_raw[:300]}")
+          # Query 2: notes table row count
+          NOTES_RAW=$(bunx wrangler d1 execute edgeever --remote \
+            --command "SELECT COUNT(*) as total FROM notes" \
+            2>&1 | tail -20 || true)
+          echo "O15 notes row count raw: $NOTES_RAW"
 
-          # Query 3: total row count across all FTS5 + other tables
-          fts_raw = d1_exec(
-              "SELECT COUNT(*) as total FROM notes_fts"
-          )
-          print(f"O15 notes_fts row count raw: {fts_raw[:300]}")
+          # Query 3: notes_fts table row count
+          FTS_RAW=$(bunx wrangler d1 execute edgeever --remote \
+            --command "SELECT COUNT(*) as total FROM notes_fts" \
+            2>&1 | tail -20 || true)
+          echo "O15 notes_fts row count raw: $FTS_RAW"
 
+          python3 - "$TABLE_COUNT_RAW" "$NOTES_RAW" "$FTS_RAW" <<'PY'
+          import json, pathlib, sys
+          table_raw, notes_raw, fts_raw = sys.argv[1], sys.argv[2], sys.argv[3]
           summary = {
-              "table_count_raw": table_count_raw[:500],
-              "notes_rows_raw": total_rows_raw[:500],
+              "table_count_raw": table_raw[:500],
+              "notes_rows_raw": notes_raw[:500],
               "fts_rows_raw": fts_raw[:500],
           }
           pathlib.Path("d1-growth.json").write_text(json.dumps(summary, indent=2))
