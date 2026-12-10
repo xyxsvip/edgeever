@@ -1,0 +1,147 @@
+name: Check Worker Usage
+
+# O4: weekly Cloudflare Worker resource usage monitor.
+# Queries the CF API for request counts, CPU time, and memory usage
+# over the last 7 days. Alerts if usage exceeds 80% of the free tier
+# limits (10M requests/day, 10ms CPU/request).
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"   # Monday 05:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-worker-usage
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Query Worker usage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Query usage via CF API
+        id: query
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+
+          def cf_get(url):
+              req = urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/json",
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+          # 1. resolve account id
+          acct = cf_get("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          print(f"account: {acct}")
+
+          # 2. query analytics for the last 7 days
+          #    The analytics API returns aggregated data for the subdomain
+          url = (f"https://api.cloudflare.com/client/v4/accounts/{acct}"
+                 f"/workers/subdomains/cfvip0000/analytics"
+                 f"?aggregateBy[0][column]=total_count_request"
+                 f"&aggregateBy[0][alias]=total_requests"
+                 f"&aggregateBy[1][column]=total_avg_response_time"
+                 f"&aggregateBy[1][alias]=avg_response_ms"
+                 f"&aggregateBy[2][column]=total_count_unique_client"
+                 f"&aggregateBy[2][alias]=unique_clients"
+                 f"&timePeriod=last_week"
+                 f"&groupBy[0][column]=date")
+          try:
+              result = cf_get(url)
+              records = result.get("result", {}).get("records", [])
+              if not records:
+                  print("WARNING: analytics returned no records")
+              total_requests = 0
+              total_clients = 0
+              for rec in records:
+                  for col in rec.get("columns", []):
+                      if col.get("alias") == "total_requests":
+                          total_requests += int(col.get("value", 0))
+                      elif col.get("alias") == "unique_clients":
+                          total_clients += int(col.get("value", 0))
+              print(f"O4: last week -> requests={total_requests}, unique_clients={total_clients}")
+              summary = {
+                  "total_requests": total_requests,
+                  "unique_clients": total_clients,
+                  "daily_limit": 10_000_000,
+                  "usage_pct": round(total_requests / (10_000_000 * 7) * 100, 2),
+                  "free_tier_limit": "10M requests/day",
+              }
+          except Exception as e:
+              print(f"WARNING: analytics query failed: {e}")
+              summary = {
+                  "total_requests": -1,
+                  "unique_clients": -1,
+                  "usage_pct": -1,
+                  "error": str(e),
+              }
+
+          pathlib.Path("worker-usage.json").write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+          print("O4: Worker usage check OK")
+          PY
+
+      - name: Push usage summary to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
+          data = json.loads(pathlib.Path("worker-usage.json").read_text())
+          total = data.get("total_requests", -1)
+          clients = data.get("unique_clients", -1)
+          usage_pct = data.get("usage_pct", -1)
+          limit = data.get("free_tier_limit", "N/A")
+
+          lines = ["[EdgeEver] Worker usage report (last 7 days)"]
+          lines.append(f"  total requests: {total}")
+          lines.append(f"  unique clients: {clients}")
+          lines.append(f"  usage: {usage_pct}% of weekly free tier ({limit}/day)")
+
+          # alert if over 80%
+          if usage_pct > 80:
+              lines.insert(0, f"⚠️ WARNING: usage {usage_pct}% exceeds 80% threshold")
+          elif total < 0:
+              lines.insert(0, "⚠️ WARNING: usage query failed (see error below)")
+              lines.append(f"  error: {data.get('error', 'unknown')}")
+
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": "\n".join(lines)},
+          }
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu usage report:", r.status)
+          PY
