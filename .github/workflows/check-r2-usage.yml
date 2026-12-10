@@ -1,0 +1,128 @@
+name: Check R2 Storage Usage
+
+# O16: weekly R2 storage usage monitor. Checks the total size and
+# object count of the edgeever-backups bucket, and pushes a summary
+# to Feishu. Alerts if total size exceeds 8GB (R2 free tier = 10GB).
+
+on:
+  schedule:
+    - cron: "37 5 * * 1"   # Monday 05:37 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-r2-usage
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Query R2 bucket size
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Query R2 usage
+        id: query
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request, urllib.parse, urllib.error
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+
+          def cf(url, method="GET", data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = urllib.request.Request(url, method=method, data=body,
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+          acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          bucket = "edgeever-backups"
+
+          # List all objects, sum sizes
+          cursor = ""
+          total_size = 0
+          object_count = 0
+          while True:
+              qs = "?limit=1000"
+              if cursor:
+                  qs += "&cursor=" + urllib.parse.quote(cursor)
+              try:
+                  r = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/list{qs}")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("O16: R2 bucket not found or empty; 0 bytes, 0 objects")
+                      pathlib.Path("r2-usage.json").write_text(json.dumps(
+                          {"total_bytes": 0, "object_count": 0, "bucket": bucket}
+                      ))
+                      raise SystemExit(0)
+                  raise
+              for o in r.get("result", {}).get("objects", []):
+                  total_size += o.get("size", 0)
+                  object_count += 1
+              cursor = r.get("result", {}).get("cursor")
+              if not cursor or not r["result"].get("truncated"):
+                  break
+
+          print(f"O16: {bucket} = {total_size} bytes ({total_size/1024/1024:.1f} MB), {object_count} objects")
+          pathlib.Path("r2-usage.json").write_text(json.dumps({
+              "total_bytes": total_size,
+              "total_mb": round(total_size / 1024 / 1024, 1),
+              "object_count": object_count,
+              "bucket": bucket,
+          }))
+
+          # Alert threshold: 8GB (80% of free tier 10GB)
+          if total_size > 8 * 1024 * 1024 * 1024:
+              print(f"O16 WARNING: bucket exceeds 8GB threshold ({total_size/1024/1024/1024:.2f} GB)")
+          PY
+
+      - name: Push R2 usage to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
+          data = json.loads(pathlib.Path("r2-usage.json").read_text())
+          mb = data.get("total_mb", data.get("total_bytes", 0) / 1024 / 1024)
+          count = data.get("object_count", 0)
+          warning = "WARNING: exceeds 8GB threshold!" if mb > 8192 else ""
+          lines = [f"[EdgeEver] R2 storage report: {data['bucket']}"]
+          lines.append(f"  total: {mb:.1f} MB ({count} objects)")
+          if warning:
+              lines.append(f"  {warning}")
+
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": "\n".join(lines)},
+          }
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu r2 report:", r.status)
+          PY
