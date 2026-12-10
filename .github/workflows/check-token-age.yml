@@ -131,11 +131,29 @@ jobs:
           sign = base64.b64encode(
               hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
           ).decode("utf-8")
+          # O9: interactive card for token expiry
+          is_expired = "EXPIRED" in msg.upper() or "expiRED" in msg
+          severity = "CRITICAL" if is_expired else "WARNING"
+          template = "red" if is_expired else "orange"
           payload = {
               "timestamp": ts,
               "sign": sign,
-              "msg_type": "text",
-              "content": {"text": "[EdgeEver] " + msg},
+              "msg_type": "interactive",
+              "card": {
+                  "header": {"title": {"tag": "plain_text",
+                                        "content": ("🔴 EdgeEver Token " + ("EXPIRED" if is_expired else "Expiring Soon"))},
+                             "template": template},
+                  "elements": [
+                      {"tag": "div", "fields": [
+                          {"is_short": True, "text": {"tag": "lark_md", "content": "**Severity**\n" + severity}},
+                          {"is_short": True, "text": {"tag": "lark_md", "content": f"**Alert**\n{msg}"}},
+                      ]},
+                      {"tag": "hr"},
+                      {"tag": "div", "text": {"tag": "lark_md",
+                          "content": "CLOUDFLARE_API_TOKEN 需要轮换。按 SOP 执行：CF 控制台生成新 token → 加为 CLOUDFLARE_API_TOKEN_NEW → 手动触发验证 → 删旧 secret → 改名。"}},
+                      {"tag": "note", "elements": [{"tag": "plain_text", "content": "EdgeEver O9 | " + severity + " | " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}]},
+                  ],
+              },
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
