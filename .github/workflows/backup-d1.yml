@@ -472,11 +472,25 @@ jobs:
           sign = base64.b64encode(
               hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
           ).decode("utf-8")
+          # O9: interactive card, WARNING for backup failure
           payload = {
               "timestamp": ts,
               "sign": sign,
-              "msg_type": "text",
-              "content": {"text": "[EdgeEver] D1 backup FAILED\nrun: " + run_id + "\n" + run_url},
+              "msg_type": "interactive",
+              "card": {
+                  "header": {"title": {"tag": "plain_text", "content": "🟡 EdgeEver D1 Backup FAILED"},
+                             "template": "orange"},
+                  "elements": [
+                      {"tag": "div", "fields": [
+                          {"is_short": True, "text": {"tag": "lark_md", "content": "**Severity**\nWARNING"}},
+                          {"is_short": True, "text": {"tag": "lark_md", "content": f"**Run**\n[{run_id}]({run_url})"}},
+                      ]},
+                      {"tag": "hr"},
+                      {"tag": "div", "text": {"tag": "lark_md",
+                          "content": f"D1 备份失败，最近一次成功备份仍保留在 R2 `edgeever-backups`。保留窗口正在缩短，请尽快修复并重跑。\n[查看 Run]({run_url})"}},
+                      {"tag": "note", "elements": [{"tag": "plain_text", "content": "EdgeEver O9 | WARNING | " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}]},
+                  ],
+              },
           }
           req = urllib.request.Request(webhook, method="POST",
               data=json.dumps(payload).encode(),
