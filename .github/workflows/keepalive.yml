@@ -1,0 +1,88 @@
+name: Keepalive Worker
+
+# O7: periodic keepalive — ping /api/health every 5 minutes to prevent
+# Cloudflare from suspending the worker during idle periods.
+#
+# Cloudflare's free tier suspends Workers after 60 min of inactivity.
+# A lightweight ping every 5 min keeps the V8 isolate warm and
+# eliminates cold-start latency on the next real user request.
+#
+# Uses the worker's /api/health endpoint (no auth required).
+# If the worker is down, the workflow fails and triggers a Feishu alert.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # every 5 minutes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-keepalive
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Ping worker health endpoint
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /api/health
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import time, urllib.request, urllib.error, sys
+          BASE = "https://edgeever.cfvip0000.workers.dev"
+          t0 = time.time()
+          try:
+              req = urllib.request.Request(BASE + "/api/health",
+                  headers={"User-Agent": "edgeever-keepalive/1.0"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  elapsed_ms = int((time.time() - t0) * 1000)
+                  if r.status != 200:
+                      print(f"WARNING: /api/health returned HTTP {r.status}", file=sys.stderr)
+                      sys.exit(1)
+                  print(f"OK: /api/health -> HTTP 200 ({elapsed_ms}ms)")
+          except urllib.error.HTTPError as e:
+              print(f"ERROR: /api/health -> HTTP {e.code}", file=sys.stderr)
+              sys.exit(1)
+          except Exception as e:
+              print(f"ERROR: /api/health -> {type(e).__name__}: {e}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Notify Feishu on keepalive failure
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, time, urllib.request
+          webhook = os.environ["FEISHU_WEBHOOK"]
+          secret = os.environ["FEISHU_SECRET"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + secret
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+          payload = {
+              "timestamp": ts,
+              "sign": sign,
+              "msg_type": "text",
+              "content": {"text": "[EdgeEver] Worker keepalive FAILED\n/api/health unreachable\nrun: " + run_id + "\n" + run_url},
+          }
+          req = urllib.request.Request(webhook, method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu alert:", r.status)
+          PY
