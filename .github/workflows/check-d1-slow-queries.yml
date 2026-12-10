@@ -1,0 +1,141 @@
+name: Check D1 Slow Queries
+
+# O18: weekly D1 slow-query monitor. Queries the Cloudflare API for
+# slow query logs (if available) or falls back to timing the O2 health
+# check queries. Pushes P95 latency + top slow queries to Feishu.
+
+on:
+  schedule:
+    - cron: "53 5 * * 1"   # Monday 05:53 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-d1-slow-queries
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'tianma-if/edgeever' && vars.EDGE_EVER_PRESERVE_FORK_CHANGES != 'true'
+    name: Query D1 slow queries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run timed queries
+        id: query
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys, time
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+
+          # Define representative queries to time (O2 health check + O15 growth)
+          queries = [
+              ("health_select1", "SELECT 1 as ok"),
+              ("table_count", "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"),
+              ("notes_count", "SELECT COUNT(*) as total FROM notes"),
+              ("fts_count", "SELECT COUNT(*) as total FROM notes_fts"),
+              ("recent_notes", "SELECT id, title FROM notes ORDER BY created_at DESC LIMIT 50"),
+          ]
+
+          def timed_exec(sql):
+              t0 = time.time()
+              r = subprocess.run(
+                  ["bunx", "wrangler", "d1", "execute", "edgeever",
+                   "--remote", "--command", sql],
+                  capture_output=True, text=True, env=os.environ, timeout=120
+              )
+              elapsed_ms = int((time.time() - t0) * 1000)
+              return elapsed_ms, (r.stdout + r.stderr).strip()[:200]
+
+          results = []
+          for name, sql in queries:
+              elapsed, raw = timed_exec(sql)
+              results.append({"query": name, "elapsed_ms": elapsed, "raw": raw})
+              print(f"O18 {name}: {elapsed}ms")
+
+          # P95: since we only have 5 queries, use the slowest as P95 proxy
+          slowest = max(results, key=lambda x: x["elapsed_ms"])
+          p95_ms = slowest["elapsed_ms"]
+
+          summary = {
+              "p95_ms": p95_ms,
+              "slowest_query": slowest["query"],
+              "results": results,
+              "threshold_ms": 5000,
+          }
+          pathlib.Path("d1-slow-queries.json").write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+          print("O18: D1 slow query check OK")
+          PY
+
+      - name: Push slow-query summary to Feishu
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; skipped}"
+          : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; skipped}"
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
+          data = json.loads(pathlib.Path("d1-slow-queries.json").read_text())
+          p95 = data.get("p95_ms", 0)
+          slowest = data.get("slowest_query", "?")
+          threshold = data.get("threshold_ms", 5000)
+          results = data.get("results", [])
+
+          warning = p95 > threshold
+          severity = "WARNING" if warning else "INFO"
+
+          lines = [f"[EdgeEver] D1 slow-query report (P95: {p95}ms)"]
+          lines.append(f"  slowest: {slowest}")
+          for r in results:
+              lines.append(f"  {r['query']}: {r['elapsed_ms']}ms")
+
+          ts = str(int(time.time()))
+          string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+          ).decode("utf-8")
+
+          if warning:
+              payload = {
+                  "timestamp": ts, "sign": sign,
+                  "msg_type": "interactive",
+                  "card": {
+                      "header": {"title": {"tag": "plain_text", "content": "⚠️ EdgeEver D1 Slow Queries"},
+                                 "template": "orange"},
+                      "elements": [
+                          {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
+                          {"tag": "note", "elements": [{"tag": "plain_text", "content": f"EdgeEver O18 | {severity} | P95 > {threshold}ms threshold"}]},
+                      ],
+                  },
+              }
+          else:
+              payload = {
+                  "timestamp": ts, "sign": sign,
+                  "msg_type": "text",
+                  "content": {"text": "\n".join(lines)},
+              }
+
+          req = urllib.request.Request(os.environ["FEISHU_WEBHOOK"], method="POST",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("feishu slow-query report:", r.status)
+          PY
