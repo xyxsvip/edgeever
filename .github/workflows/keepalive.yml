@@ -3,10 +3,14 @@ name: Keepalive Worker
 # O7: periodic keepalive — ping /api/health every 5 minutes to prevent
 # Cloudflare from suspending the worker during idle periods.
 #
-# O24: 30-minute alert silence window. If the previous keepalive failure
-# pushed a Feishu alert within the last 30 min, this run skips the alert.
-# On recovery (health check succeeds), the silence marker is cleared so
-# the next failure triggers a fresh alert.
+# O24: 30-minute alert silence window. The silence marker is stored in a
+# repo file (ops/keepalive-silence.json) read/written via the GitHub
+# Contents API using GITHUB_TOKEN — this avoids Cloudflare R2's S3-style
+# data-plane semantics (the CF R2 management API does not return a
+# parseable object body, so an R2-stored marker would not round-trip).
+# If the last failure alert was < 30 min ago, this run suppresses the
+# Feishu push. On recovery the marker is cleared so the next failure
+# triggers a fresh alert.
 
 on:
   schedule:
@@ -14,7 +18,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: edgeever-keepalive
@@ -27,6 +31,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
       - name: Ping /api/health
         id: ping
         run: |
@@ -58,27 +67,43 @@ jobs:
         if: steps.ping.outcome == 'success'
         continue-on-error: true
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.parse
-          token = os.environ["CLOUDFLARE_API_TOKEN"]
-          def cf(url, method="GET", data=None):
-              body = json.dumps(data).encode() if data is not None else None
-              req = urllib.request.Request(url, method=method, data=body,
-                  headers={"Authorization": "Bearer " + token,
-                           "Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return r.status
-          acct = json.loads(urllib.request.urlopen(urllib.request.Request(
-              "https://api.cloudflare.com/client/v4/accounts",
-              headers={"Authorization": "Bearer " + token}), timeout=30).read())["result"][0]["id"]
-          bucket = "edgeever-backups"
-          key = "keepalive-silence.json"
-          url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(key)}"
-          status = cf(url, method="DELETE")
-          print(f"O24: silence marker cleared (HTTP {status})")
+          import base64, json, os, urllib.request, urllib.error
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          file = "ops/keepalive-silence.json"
+          base = "https://api.github.com"
+          # Read current sha (404 is OK — nothing to clear)
+          def gh(url, method="GET", body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, method=method, data=data, headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "edgeever-keepalive/1.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("O24: no silence marker to clear")
+                      return None
+                  raise
+          info = gh(f"{base}/repos/{repo}/contents/{file}?ref=main")
+          if info:
+              gh(f"{base}/repos/{repo}/contents/{file}", method="PUT", body={
+                  "message": "O24: clear keepalive silence marker (recovery)",
+                  "content": base64.b64encode(b"{}\n").decode(),
+                  "sha": info["sha"],
+                  "branch": "main",
+              })
+              print("O24: silence marker cleared (recovery)")
+          else:
+              print("O24: nothing to clear")
           PY
 
       - name: Notify Feishu on keepalive failure with silence window (O24)
@@ -87,57 +112,58 @@ jobs:
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           : "${FEISHU_WEBHOOK:?FEISHU_WEBHOOK secret not set; alert skipped}"
           : "${FEISHU_SECRET:?FEISHU_SECRET secret not set; alert skipped}"
           python3 - <<'PY'
-          import base64, hashlib, hmac, json, os, time, urllib.request, urllib.parse
+          import base64, hashlib, hmac, json, os, time, urllib.request, urllib.error
           webhook = os.environ["FEISHU_WEBHOOK"]
           secret = os.environ["FEISHU_SECRET"]
-          cf_token = os.environ["CLOUDFLARE_API_TOKEN"]
+          gh_token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          base = "https://api.github.com"
           run_id = os.environ.get("GITHUB_RUN_ID", "unknown")
-          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + run_id
+          run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + repo + "/actions/runs/" + run_id
 
-          # O24: check silence window (30 min)
           SILENCE_MINUTES = 30
-          silence_key = "keepalive-silence.json"
-          def cf_get(url):
-              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + cf_token})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return json.load(r)
-          def cf_put(url, data):
-              req = urllib.request.Request(url, method="PUT",
-                  data=json.dumps(data).encode(),
-                  headers={"Authorization": "Bearer " + cf_token,
-                           "Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return r.status
+          file = "ops/keepalive-silence.json"
 
-          acct = cf_get("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
-          bucket = "edgeever-backups"
+          def gh(url, method="GET", body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, method=method, data=data, headers={
+                  "Authorization": "Bearer " + gh_token,
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "edgeever-keepalive/1.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
 
-          # Try to read the silence marker from R2
+          # O24: read the silence marker from the repo file
           should_alert = True
-          try:
-              r = cf_get(f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(silence_key)}")
-              # R2 objects API returns 200 with body on GET
-              marker = json.loads(r.get("body", "{}")) if isinstance(r, dict) else {}
-              last_alert_ts = marker.get("last_alert_ts", 0)
-              now_ts = time.time()
-              elapsed_min = (now_ts - last_alert_ts) / 60
-              if elapsed_min < SILENCE_MINUTES:
-                  should_alert = False
-                  print(f"O24: silence active ({int(elapsed_min)}min since last alert < {SILENCE_MINUTES}min); skipping")
-          except Exception:
-              # No marker or R2 read failed -> alert
-              should_alert = True
+          last_alert_ts = 0
+          info = gh(f"{base}/repos/{repo}/contents/{file}?ref=main")
+          if info:
+              try:
+                  marker = json.loads(base64.b64decode(info.get("content", "")).decode() or "{}")
+                  last_alert_ts = float(marker.get("last_alert_ts", 0))
+              except Exception:
+                  last_alert_ts = 0
+          elapsed_min = (time.time() - last_alert_ts) / 60 if last_alert_ts else 999
+          if last_alert_ts and elapsed_min < SILENCE_MINUTES:
+              should_alert = False
+              print(f"O24: silence active ({int(elapsed_min)}min since last alert < {SILENCE_MINUTES}min); skipping")
 
           if not should_alert:
               print("O24: alert suppressed by silence window")
           else:
-              # Push Feishu alert (O9 interactive card)
               ts = str(int(time.time()))
               string_to_sign = ts + "\n" + secret
               sign = base64.b64encode(
@@ -168,12 +194,15 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   print("feishu alert:", r.status)
 
-              # Write silence marker to R2
+              # Write silence marker to the repo file (create or update)
+              marker = {"last_alert_ts": time.time(), "run_id": run_id}
+              body = {"message": f"O24: keepalive silence marker (run {run_id})",
+                      "content": base64.b64encode(json.dumps(marker).encode()).decode(),
+                      "branch": "main"}
+              if info:
+                  body["sha"] = info["sha"]
               try:
-                  cf_put(
-                      f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{urllib.parse.quote(silence_key)}",
-                      {"last_alert_ts": time.time(), "run_id": run_id}
-                  )
+                  gh(f"{base}/repos/{repo}/contents/{file}", method="PUT", body=body)
                   print("O24: silence marker written (30min window)")
               except Exception as e:
                   print(f"O24: failed to write silence marker: {e}")
