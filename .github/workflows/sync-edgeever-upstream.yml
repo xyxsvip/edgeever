@@ -703,14 +703,30 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
-          # Capture the currently active deployment id for O14 rollback.
-          # `wrangler deployments list` returns a JSON array; we take the first
-          # entry's id (the currently-live deployment before this one).
-          OLD_DEPLOY_ID="$(bunx wrangler deployments list --config wrangler.toml 2>/dev/null \
-            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['id'] if d else '')" \
-            || echo "")"
-          echo "O14: current live deployment id: ${OLD_DEPLOY_ID:-N/A}"
-          echo "OLD_DEPLOY_ID=${OLD_DEPLOY_ID}" >> "$GITHUB_ENV"
+          # O14: capture the currently-active Worker VERSION for rollback.
+          # `GET /workers/{worker}` returns the live worker whose `etag` is
+          # the active version id. We roll back by re-deploying that version
+          # via POST /workers/{worker}/versions/{version}/deployments (the
+          # correct CF semantics — NOT the PUT /deployments/{id} form).
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          def cf(url):
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          acct = cf("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          worker = "edgeever"
+          old_ver = ""
+          try:
+              w = cf(f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/{worker}")
+              old_ver = w.get("etag", "") or ""
+          except Exception as e:
+              print(f"O14: could not read current active version ({e}); rollback will be skipped")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"OLD_VERSION={old_ver}\n")
+          print(f"O14: current active version: {old_ver or 'N/A'}")
+          PY
           # Deploy the worker (wrangler.toml now has the real D1 id bound)
           bunx wrangler deploy --config wrangler.toml
 
@@ -911,7 +927,7 @@ jobs:
       # then pushes a Feishu alert. Uses `continue-on-error` so a rollback
       # failure does not mask the original probe failure.
       - name: O14 auto-rollback on probe failure
-        if: failure() && env.OLD_DEPLOY_ID != ''
+        if: failure() && env.OLD_VERSION != ''
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -919,40 +935,43 @@ jobs:
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
         run: |
           set -euo pipefail
-          echo "O14: probe failed, rolling back to deployment ${OLD_DEPLOY_ID}"
+          echo "O14: probe failed, rolling back to version ${OLD_VERSION}"
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error, time, base64, hashlib, hmac
           token = os.environ["CLOUDFLARE_API_TOKEN"]
-          old_id = os.environ.get("OLD_DEPLOY_ID", "").strip()
-          if not old_id:
-              print("O14: no OLD_DEPLOY_ID captured; skipping rollback")
-              sys.exit(0)
+          old_ver = os.environ.get("OLD_VERSION", "").strip()
+          if not old_ver:
+              print("O14: no OLD_VERSION captured; skipping rollback")
+              raise SystemExit(0)
 
-          # Look up the account id
           def cf_get(url):
               req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.load(r)
           acct = cf_get("https://api.cloudflare.com/client/v4/accounts")["result"][0]["id"]
+          worker = "edgeever"
 
-          # Roll back: PUT the old deployment as the live one
-          rollback_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/deployments/{old_id}"
-          req = urllib.request.Request(rollback_url, method="PUT",
-              data=json.dumps({}).encode(),
+          # O14 rollback: re-deploy the previously-active version to ALL regions.
+          # POST /workers/{worker}/versions/{version}/deployments with a
+          # single placement {type:"all", flexible:false} makes this version
+          # the live one globally (the documented CF rollback mechanism).
+          rollback_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/{worker}/versions/{old_ver}/deployments"
+          body = json.dumps({"placements": [{"type": "all", "flexible": False}]}).encode()
+          req = urllib.request.Request(rollback_url, method="POST", data=body,
               headers={"Authorization": "Bearer " + token,
                        "Content-Type": "application/json"})
           try:
               with urllib.request.urlopen(req, timeout=30) as r:
-                  print(f"O14: rollback to {old_id} -> HTTP {r.status}")
+                  print(f"O14: rollback to version {old_ver} -> HTTP {r.status}")
               rollback_ok = True
           except urllib.error.HTTPError as e:
-              print(f"O14: rollback FAILED -> HTTP {e.code}: {e.read().decode()[:200]}")
+              print(f"O14: rollback FAILED -> HTTP {e.code}: {e.read().decode()[:300]}")
               rollback_ok = False
           except Exception as e:
               print(f"O14: rollback error: {type(e).__name__}: {e}")
               rollback_ok = False
 
-          # Feishu alert
+          # Feishu alert (O9 interactive card)
           webhook = os.environ.get("FEISHU_WEBHOOK", "")
           secret = os.environ.get("FEISHU_SECRET", "")
           if webhook and secret:
@@ -962,17 +981,22 @@ jobs:
                   hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
               ).decode("utf-8")
               status_text = "OK" if rollback_ok else "FAILED"
+              run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + os.environ.get("GITHUB_RUN_ID", "?")
               payload = {
                   "timestamp": ts, "sign": sign,
-                  "msg_type": "text",
-                  "content": {"text": (
-                      f"[EdgeEver] O14 auto-rollback {status_text}\n"
-                      f"rollback to deployment: {old_id}\n"
-                      f"run: {os.environ.get('GITHUB_RUN_ID', '?')}\n"
-                      f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/"
-                      f"{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/"
-                      f"{os.environ.get('GITHUB_RUN_ID','?')}"
-                  )},
+                  "msg_type": "interactive",
+                  "card": {
+                      "header": {"title": {"tag": "plain_text",
+                                            "content": f"{'🟢' if rollback_ok else '🔴'} EdgeEver O14 auto-rollback {status_text}"},
+                                 "template": ("green" if rollback_ok else "red")},
+                      "elements": [
+                          {"tag": "div", "text": {"tag": "lark_md",
+                              "content": (f"探测失败，自动回滚到版本 `{old_ver}`：{status_text}\n"
+                                          f"[查看 Run]({run_url})")}},
+                          {"tag": "note", "elements": [{"tag": "plain_text",
+                              "content": "EdgeEver O14 | " + status_text + " | " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}]},
+                      ],
+                  },
               }
               r = urllib.request.Request(webhook, method="POST",
                   data=json.dumps(payload).encode(),
