@@ -54,13 +54,26 @@ jobs:
             2>&1 | tail -20 || true)
           echo "O15 notes_fts row count raw: $FTS_RAW"
 
-          python3 - "$TABLE_COUNT_RAW" "$NOTES_RAW" "$FTS_RAW" <<'PY'
+          # Query 4: worker_versions table count (O21 cleanup)
+          WV_RAW=$(bunx wrangler d1 execute edgeever --remote \
+            --command "SELECT COUNT(*) as total FROM worker_versions" \
+            2>&1 | tail -20 || true)
+          echo "O21 worker_versions row count raw: $WV_RAW"
+
+          # O21: cleanup worker_versions older than 30 days
+          bunx wrangler d1 execute edgeever --remote \
+            --command "DELETE FROM worker_versions WHERE deployed_at < datetime('now', '-30 days')" \
+            2>&1 | tail -5 || true
+          echo "O21: worker_versions 30-day cleanup done"
+
+          python3 - "$TABLE_COUNT_RAW" "$NOTES_RAW" "$FTS_RAW" "$WV_RAW" <<'PY'
           import json, pathlib, sys
-          table_raw, notes_raw, fts_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+          table_raw, notes_raw, fts_raw, wv_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           summary = {
               "table_count_raw": table_raw[:500],
               "notes_rows_raw": notes_raw[:500],
               "fts_rows_raw": fts_raw[:500],
+              "worker_versions_raw": wv_raw[:500],
           }
           pathlib.Path("d1-growth.json").write_text(json.dumps(summary, indent=2))
           print(json.dumps(summary, indent=2))
@@ -83,10 +96,12 @@ jobs:
           table_raw = data.get("table_count_raw", "N/A")
           notes_raw = data.get("notes_rows_raw", "N/A")
           fts_raw = data.get("fts_rows_raw", "N/A")
+          wv_raw = data.get("worker_versions_raw", "N/A")
           lines = ["[EdgeEver] D1 growth report"]
           lines.append(f"  tables: {table_raw}")
           lines.append(f"  notes: {notes_raw}")
           lines.append(f"  notes_fts: {fts_raw}")
+          lines.append(f"  worker_versions: {wv_raw}")
 
           ts = str(int(time.time()))
           string_to_sign = ts + "\n" + os.environ["FEISHU_SECRET"]
