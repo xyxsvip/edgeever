@@ -69,19 +69,30 @@ jobs:
               if not records:
                   print("WARNING: analytics returned no records")
               total_requests = 0
+              peak_day_requests = 0
               total_clients = 0
               for rec in records:
+                  day_requests = 0
+                  day_clients = 0
                   for col in rec.get("columns", []):
                       if col.get("alias") == "total_requests":
-                          total_requests += int(col.get("value", 0))
+                          day_requests += int(col.get("value", 0))
                       elif col.get("alias") == "unique_clients":
-                          total_clients += int(col.get("value", 0))
-              print(f"O4: last week -> requests={total_requests}, unique_clients={total_clients}")
+                          day_clients += int(col.get("value", 0))
+                  total_requests += day_requests
+                  total_clients += day_clients
+                  # O4 fix: CF free tier is a DAILY rolling 10M limit, so
+                  # the meaningful utilization metric is the PEAK single-day
+                  # count, not the weekly total. Track the max day.
+                  peak_day_requests = max(peak_day_requests, day_requests)
+              print(f"O4: last week -> total={total_requests}, peak_day={peak_day_requests}, clients={total_clients}")
               summary = {
                   "total_requests": total_requests,
+                  "peak_day_requests": peak_day_requests,
                   "unique_clients": total_clients,
                   "daily_limit": 10_000_000,
-                  "usage_pct": round(total_requests / (10_000_000 * 7) * 100, 2),
+                  "usage_pct": round(peak_day_requests / 10_000_000 * 100, 2),
+                  "usage_basis": "peak single day vs daily free tier (10M/day)",
                   "free_tier_limit": "10M requests/day",
               }
           except Exception as e:
@@ -112,14 +123,16 @@ jobs:
           import base64, hashlib, hmac, json, os, pathlib, time, urllib.request
           data = json.loads(pathlib.Path("worker-usage.json").read_text())
           total = data.get("total_requests", -1)
+          peak = data.get("peak_day_requests", -1)
           clients = data.get("unique_clients", -1)
           usage_pct = data.get("usage_pct", -1)
           limit = data.get("free_tier_limit", "N/A")
 
           lines = ["[EdgeEver] Worker usage report (last 7 days)"]
+          lines.append(f"  peak day requests: {peak}  <- 用于额度计算")
           lines.append(f"  total requests: {total}")
           lines.append(f"  unique clients: {clients}")
-          lines.append(f"  usage: {usage_pct}% of weekly free tier ({limit}/day)")
+          lines.append(f"  usage: {usage_pct}% of daily free tier ({limit})")
 
           # alert if over 80%
           if usage_pct > 80:
