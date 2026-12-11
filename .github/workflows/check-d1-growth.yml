@@ -60,9 +60,15 @@ jobs:
             2>&1 | tail -20 || true)
           echo "O21 worker_versions row count raw: $WV_RAW"
 
-          # O21: cleanup worker_versions older than 30 days
+          # O21: cleanup worker_versions older than 30 days.
+          # O20 writes deployed_at in ISO-8601 Z format (YYYY-MM-DDTHH:MM:SSZ),
+          # so the boundary string must use the SAME format for a reliable
+          # lexicographic comparison. datetime('now') outputs a space-separated
+          # non-Z format that would not compare correctly against O20's value.
+          CUTOFF=$(python3 -c "import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ'))")
+          echo "O21: cleaning worker_versions with deployed_at < ${CUTOFF}"
           bunx wrangler d1 execute edgeever --remote \
-            --command "DELETE FROM worker_versions WHERE deployed_at < datetime('now', '-30 days')" \
+            --command "DELETE FROM worker_versions WHERE deployed_at < '${CUTOFF}'" \
             2>&1 | tail -5 || true
           echo "O21: worker_versions 30-day cleanup done"
 
